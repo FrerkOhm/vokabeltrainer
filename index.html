@@ -62,6 +62,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <div class="de" id="de">Tippe auf Start</div>
     <div class="en" id="en"></div>
     <div class="heard" id="heard"></div>
+    <div class="status" id="mic"></div>
     <div class="bar" id="bar"></div>
   </div>
   <button id="go">Start</button>
@@ -76,7 +77,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <div><b id="sGood">0</b><span>sitzt</span></div>
     <div><b id="sToday">0</b><span>heute</span></div>
   </div>
-  <p class="hint">Sprachbefehle: „skip“, „repeat“, „pause“ oder „stop“.</p>
+  <p class="hint">Sprachbefehle: „skip“, „repeat“, „pause“ oder „stop“. Hört die App dich nicht, tippe beim Sprechen auf die Karte.</p>
 </main>
 
 <dialog id="setDlg">
@@ -210,92 +211,73 @@ function voiceFor(lang, name) {
   return vs.find(v => v.name === name) || vs.find(v => /premium|enhanced|erweitert/i.test(v.name)) || vs.find(v => v.localService) || vs[0];
 }
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
-function speak(text, lang) {
+function speak(text, lang, onEndSync) {
   return new Promise(res => {
-    if (!('speechSynthesis' in window)) return res();
+    if (!('speechSynthesis' in window)) { onEndSync?.(); return res(); }
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = lang === 'de' ? 'de-DE' : 'en-US';
     const v = voiceFor(lang === 'de' ? 'de' : 'en-US', lang === 'de' ? S.vDe : S.vEn); if (v) u.voice = v;
     u.rate = S.rate;
-    let done = false; const fin = () => { if (!done) { done = true; clearTimeout(t); res(); } };
+    let done = false; const fin = () => { if (!done) { done = true; clearTimeout(t); try { onEndSync?.(); } catch (e) {} res(); } };
     u.onend = fin; u.onerror = fin;
     const t = setTimeout(fin, 2500 + text.length * 160); // Sicherheitsnetz, falls onend ausbleibt
     speechSynthesis.speak(u);
   });
 }
 
-// ---------- Töne ----------
-let ac;
-function beep(ok) {
-  try {
-    ac ??= new (window.AudioContext || window.webkitAudioContext)();
-    const notes = ok ? [880, 1320] : [330, 220];
-    notes.forEach((f, i) => {
-      const o = ac.createOscillator(), g = ac.createGain();
-      o.frequency.value = f; o.type = 'sine';
-      const t0 = ac.currentTime + i * 0.12;
-      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.35, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.11);
-      o.connect(g).connect(ac.destination); o.start(t0); o.stop(t0 + 0.12);
-    });
-  } catch (e) {}
-  return wait(280);
-}
+// ---------- Rückmeldung ----------
+// Keine Web-Audio-Töne: abgespielte Medien legen auf iOS die Spracherkennung lahm (WebKit-Bug 321436).
+function beep(ok) { return speak(ok ? 'Richtig' : 'Nein', 'de'); }
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- Spracherkennung ----------
-// iOS erlaubt den Start der Erkennung nur direkt nach einem Tipp. Deshalb läuft EINE Erkennung
-// durchgehend, ab dem Tipp auf Start, und wir werten nur aus, was während der Antwortphase gehört wird.
+// Umgehung für iOS 26/27 (WebKit-Bug 321436): pro Wort eine neue, kurze Erkennung (continuous = false),
+// gestartet direkt im Ende-Ereignis der Sprachausgabe, und nie per stop()/abort() abbrechen.
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, recAlive = false, recResults = [], onHeard = null, recErr = '', restarts = 0;
-function joinFrom(list, from) { return list.slice(from).map(r => r[0].transcript).join(' ').trim(); }
+let rec = null, recEnded = Promise.resolve(), onHeard = null, recResults = [], blocked = false;
 function startRecognizer() {
-  if (!SR) return false;
-  try { rec?.abort(); } catch (e) {}
+  if (!SR || blocked) return;
   const r = new SR(); rec = r;
-  r.lang = 'en-US'; r.interimResults = true; r.continuous = true; r.maxAlternatives = 3;
-  r.onstart = () => { recAlive = true; recErr = ''; };
-  r.onresult = e => { if (r !== rec) return; recResults = Array.from(e.results); restarts = 0; onHeard?.(); };
+  r.lang = 'en-US'; r.interimResults = true; r.continuous = false; r.maxAlternatives = 3;
+  let endRes; recEnded = new Promise(res => endRes = res);
+  recResults = [];
+  r.onresult = e => { if (r !== rec) return; recResults = Array.from(e.results); onHeard?.(); };
   r.onerror = e => {
-    if (r !== rec) return;
-    recErr = e.error;
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-      const why = e.error === 'service-not-allowed'
-        ? 'iOS hat die Spracherkennung abgelehnt (service-not-allowed). Bitte prüfe: Einstellungen > Siri: „Siri“ bzw. „Auf Siri hören / Seitentaste“ an, und Einstellungen > Allgemein > Tastatur > „Diktierfunktion“ an. Danach Safari ganz schließen und neu öffnen.'
-        : 'Kein Zugriff auf Mikrofon oder Spracherkennung (not-allowed). Bitte prüfe: Einstellungen > Apps > Safari > Mikrofon auf „Fragen“ oder „Erlauben“, und in Safari über das „aA“-Symbol > Website-Einstellungen > Mikrofon „Erlauben“. Dann die Seite neu laden und Start tippen.';
-      showWarn(why); stop();
+      blocked = true;
+      showWarn(e.error === 'service-not-allowed'
+        ? 'iOS hat die Spracherkennung abgelehnt (service-not-allowed). Bitte prüfe: Einstellungen > Siri an, und Einstellungen > Allgemein > Tastatur > „Diktierfunktion“ an. Dann Safari ganz schließen und neu öffnen.'
+        : 'Kein Zugriff auf Mikrofon oder Spracherkennung (not-allowed). Bitte prüfe in Safari über das „aA“-Symbol > Website-Einstellungen > Mikrofon „Erlauben“. Dann die Seite neu laden und Start tippen.');
+      stop();
     }
   };
-  r.onend = () => {
-    if (r !== rec) return;
-    recAlive = false; recResults = [];
-    if (running && !/not-allowed/.test(recErr) && restarts < 30) {
-      restarts++;
-      setTimeout(() => { if (running && r === rec) { try { r.start(); } catch (e) {} } }, 150);
-    }
-  };
-  try { r.start(); return true; } catch (e) { showWarn('Spracherkennung konnte nicht starten: ' + e.message); return false; }
+  r.onend = () => { if (r === rec) $('mic').textContent = ''; endRes(); };
+  r.onaudiostart = () => { if (r === rec) $('mic').textContent = 'Mikrofon an'; };
+  r.onspeechstart = () => { if (r === rec) $('mic').textContent = 'höre Sprache …'; };
+  setTimeout(endRes, 15000); // Sicherheitsnetz, falls iOS kein Ende meldet
+  try { r.start(); } catch (e) { endRes(); }
+}
+// Auf das Ende der laufenden Erkennung warten (höchstens maxMs). Nur im Notfall abbrechen.
+async function settle(maxMs) {
+  const ok = await Promise.race([recEnded.then(() => true), wait(maxMs).then(() => false)]);
+  if (!ok && rec) { try { rec.abort(); } catch (e) {} rec = null; await wait(300); }
 }
 function listen(it, ms) {
   // liefert {type:'answer'|'cmd'|'timeout', text, cmd, t}
   return new Promise(res => {
     let finished = false, last = '';
     const t0 = performance.now();
-    // Alles, was vor der Antwortphase gehört wurde (z. B. die Stimme der App), ignorieren
-    let base = recResults.length, pre = '';
-    if (base && !recResults[base - 1].isFinal) { base--; pre = recResults[base][0].transcript.trim(); }
     const done = out => {
       if (finished) return; finished = true; clearTimeout(timer); cancelAnimationFrame(raf);
-      onHeard = null; $('bar').style.width = '0'; res(out);
+      onHeard = null; window.__abortListen = null; $('bar').style.width = '0'; res(out);
     };
     onHeard = () => {
-      if (recResults.length < base) { base = 0; pre = ''; } // Erkennung wurde neu gestartet
-      let txt = joinFrom(recResults, base);
-      if (pre && txt.startsWith(pre)) txt = txt.slice(pre.length).trim();
+      const txt = recResults.map(r => r[0].transcript).join(' ').trim();
       if (!txt) return;
       last = txt;
       const alts = [txt];
-      for (let i = base; i < recResults.length; i++) for (let k = 1; k < recResults[i].length; k++) alts.push(recResults[i][k].transcript);
+      for (const r of recResults) for (let k = 1; k < r.length; k++) alts.push(r[k].transcript);
       $('heard').textContent = '„' + txt + '“';
       const t = (performance.now() - t0) / 1000;
       if (alts.some(a => matches(a, it))) return done({ type: 'answer', text: txt, ok: true, t });
@@ -304,10 +286,16 @@ function listen(it, ms) {
     if (!running) return done({ type: 'timeout', text: '' });
     const timer = setTimeout(() => done({ type: last ? 'answer' : 'timeout', text: last, ok: false, t: ms / 1000 }), ms);
     let raf; const tick = () => { $('bar').style.width = Math.min(100, (performance.now() - t0) / ms * 100) + '%'; raf = requestAnimationFrame(tick); }; tick();
-    if (SR && rec && !recAlive && running) { try { rec.start(); } catch (e) {} }
     window.__abortListen = () => done({ type: 'timeout', text: '' });
+    onHeard();
   });
 }
+// Notfall-Knopf: Antippen der Karte startet die Erkennung neu, direkt aus der Tipp-Geste
+$('stage').onclick = () => {
+  if (!running || !onHeard || !SR) return;
+  try { rec?.abort(); } catch (e) {}
+  startRecognizer();
+};
 
 // ---------- Ablauf ----------
 let running = false, current = null, forceKnown = false, forceSkip = false, wakeLock = null;
@@ -318,7 +306,9 @@ async function loop() {
     const it = current || pickNext(); current = it; lastId = it.id;
     show(it);
     $('status').textContent = 'Frage';
-    await speak(it.de, 'de');
+    await settle(6000);
+    if (!running) break;
+    await speak(it.de, 'de', () => { if (running) startRecognizer(); });
     if (!running) break;
     $('status').textContent = SR ? 'Ich höre zu …' : 'Denk nach …';
     forceKnown = forceSkip = false;
@@ -327,9 +317,10 @@ async function loop() {
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
     if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
     if (r.type === 'blocked') { stop(); break; }
-    if (r.type === 'cmd' && r.cmd === 'stop') { stop(); await speak('Pause', 'de'); break; }
+    if (r.type === 'cmd' && r.cmd === 'stop') { stop(); await settle(2000); await speak('Pause', 'de'); break; }
     if (r.type === 'cmd' && r.cmd === 'repeat') { continue; }
     $('en').textContent = it.answers[0];
+    await settle(2500);
     if (r.type === 'answer' && r.ok) {
       const fast = r.t <= S.fast;
       setStage('ok'); $('status').textContent = fast ? 'Richtig, sitzt!' : 'Richtig';
@@ -339,7 +330,7 @@ async function loop() {
     } else {
       setStage('bad');
       $('status').textContent = r.type === 'cmd' ? 'Übersprungen' : (r.text ? 'Leider nicht' : 'Zeit abgelaufen');
-      if (SR) await beep(false);
+      if (SR && r.type !== 'cmd') await beep(false);
       await speak(it.answers[0], 'en');
       await wait(300);
       await speak(it.answers[0], 'en'); // zweimal zum Einprägen
@@ -351,10 +342,8 @@ async function loop() {
 }
 async function start() {
   $('warn').style.display = SR ? 'none' : 'block';
-  running = true; restarts = 0;
-  startRecognizer(); // muss synchron im Tipp passieren (iOS)
-  // Audio in der Tipp-Geste freischalten (iOS)
-  try { ac ??= new (window.AudioContext || window.webkitAudioContext)(); ac.resume(); } catch (e) {}
+  running = true; blocked = false;
+  // Sprachausgabe in der Tipp-Geste freischalten (iOS)
   if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }
   $('go').textContent = 'Pause'; $('go').classList.add('run');
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {}
@@ -363,7 +352,6 @@ async function start() {
 function stop() {
   running = false; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
   $('status').textContent = 'Pausiert'; $('bar').style.width = '0';
-  try { rec?.abort(); } catch (e) {} rec = null; recAlive = false; recResults = [];
   window.__abortListen?.();
   try { speechSynthesis.cancel(); } catch (e) {}
   try { wakeLock?.release(); } catch (e) {} wakeLock = null;
