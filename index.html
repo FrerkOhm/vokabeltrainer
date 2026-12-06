@@ -77,7 +77,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <div><b id="sGood">0</b><span>sitzt</span></div>
     <div><b id="sToday">0</b><span>heute</span></div>
   </div>
-  <p class="hint">Sprachbefehle: „skip“, „repeat“, „pause“ oder „stop“. Hört die App dich nicht, tippe beim Sprechen auf die Karte.</p>
+  <p class="hint">Sprachbefehle: „skip“, „repeat“, „stop“ (oder „pause“, „end“, „quit“) zum Beenden. Hört die App dich nicht, tippe beim Sprechen auf die Karte.</p>
 </main>
 
 <dialog id="setDlg">
@@ -185,7 +185,7 @@ function matches(heard, it) {
 }
 const CMD = {
   skip: ['skip', 'skipped', 'skip it', 'skip this', 'skip that', 'i do not know', 'i dont know', 'no idea', 'next one', 'pass it'],
-  stop: ['stop', 'pause', 'paws', 'pose', 'stop it', 'halt', 'stop please', 'pause please'],
+  stop: ['stop', 'pause', 'paws', 'pose', 'stop it', 'halt', 'stop please', 'pause please', 'end', 'the end', 'quit', 'exit', 'finish', 'finished', 'done', 'im done', 'i am done', 'thats it for today', 'goodbye', 'bye'],
   repeat: ['repeat', 'again', 'say again', 'repeat that', 'say it again', 'one more time', 'come again']
 };
 function command(heard, it) {
@@ -317,7 +317,7 @@ async function loop() {
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
     if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
     if (r.type === 'blocked') { stop(); break; }
-    if (r.type === 'cmd' && r.cmd === 'stop') { stop(); await settle(2000); await speak('Pause', 'de'); break; }
+    if (r.type === 'cmd' && r.cmd === 'stop') { stop(); await speak('Beendet', 'de'); break; }
     if (r.type === 'cmd' && r.cmd === 'repeat') { continue; }
     $('en').textContent = it.answers[0];
     await settle(2500);
@@ -350,7 +350,9 @@ async function start() {
   loop();
 }
 function stop() {
-  running = false; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
+  running = false;
+  // Beim Beenden das Mikrofon sofort abschalten (Neustart kommt ohnehin erst per Tipp)
+  try { rec?.abort(); } catch (e) {} rec = null; $('mic').textContent = ''; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
   $('status').textContent = 'Pausiert'; $('bar').style.width = '0';
   window.__abortListen?.();
   try { speechSynthesis.cancel(); } catch (e) {}
