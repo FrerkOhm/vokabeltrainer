@@ -77,7 +77,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <div><b id="sGood">0</b><span>sitzt</span></div>
     <div><b id="sToday">0</b><span>heute</span></div>
   </div>
-  <p class="hint">Sprachbefehle: „skip“, „repeat“, „stop“ (oder „pause“, „end“, „quit“) zum Beenden. Hört die App dich nicht, tippe beim Sprechen auf die Karte.</p>
+  <p class="hint">Sprachbefehle: „skip“, „repeat“, „stop“ (oder „pause“, „end“, „quit“) zum Beenden. Beim ersten Öffnen lädt die App einmalig die Spracherkennung (am besten im WLAN).</p>
 </main>
 
 <dialog id="setDlg">
@@ -88,6 +88,16 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
   <input type="range" id="fIn" min="1" max="6" step="0.5">
   <label>Sprechtempo: <b id="rVal"></b></label>
   <input type="range" id="rIn" min="0.6" max="1.3" step="0.05">
+  <label>Spracherkennung</label>
+  <select id="engIn">
+    <option value="local">Auf dem iPhone (Whisper, empfohlen)</option>
+    <option value="apple">Apple / Safari (fehleranfällig seit iOS 26.6)</option>
+  </select>
+  <label>Whisper-Modell</label>
+  <select id="modIn">
+    <option value="Xenova/whisper-tiny.en">Klein und schnell (ca. 40 MB)</option>
+    <option value="Xenova/whisper-base.en">Genauer, langsamer (ca. 80 MB)</option>
+  </select>
   <label>Deutsche Stimme</label><select id="vDe"></select>
   <label>Englische Stimme (US)</label><select id="vEn"></select>
   <label>Neue Wörter pro Sitzung höchstens</label>
@@ -117,7 +127,7 @@ let store = {};
 try { store = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) {}
 store.cards ??= {};
 store.step ??= 0;
-store.settings = Object.assign({ wait: 6, fast: 3, rate: 0.95, vDe: '', vEn: '', newMax: 25 }, store.settings || {});
+store.settings = Object.assign({ wait: 6, fast: 3, rate: 0.95, vDe: '', vEn: '', newMax: 25, engine: 'local', model: 'Xenova/whisper-tiny.en' }, store.settings || {});
 store.day ??= '';
 store.today ??= 0;
 const S = store.settings;
@@ -292,10 +302,120 @@ function listen(it, ms) {
 }
 // Notfall-Knopf: Antippen der Karte startet die Erkennung neu, direkt aus der Tipp-Geste
 $('stage').onclick = () => {
-  if (!running || !onHeard || !SR) return;
+  if (!running || !onHeard || !SR || S.engine !== 'apple') return;
   try { rec?.abort(); } catch (e) {}
   startRecognizer();
 };
+
+// ---------- Lokale Spracherkennung (Whisper auf dem Gerät) ----------
+// Umgeht Apples Spracherkennung komplett: Mikrofon per getUserMedia, Sprache per Lautstärke erkennen,
+// das Gesprochene mit Whisper direkt im Browser in Text umwandeln. Nichts verlässt das iPhone.
+const TF_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.web.min.js';
+let asr = null, asrModel = '', asrLoading = null;
+function loadASR() {
+  if (asr && asrModel === S.model) return Promise.resolve(asr);
+  if (asrLoading) return asrLoading;
+  const files = {};
+  const show = () => {
+    let l = 0, t = 0; for (const f of Object.values(files)) { l += f.loaded || 0; t += f.total || 0; }
+    $('mic').textContent = t ? 'Lade Spracherkennung … ' + Math.round(l / t * 100) + ' %' : 'Lade Spracherkennung …';
+  };
+  asrLoading = (async () => {
+    const T = await import(TF_URL);
+    T.env.allowLocalModels = false;
+    const model = S.model;
+    const pipe = await T.pipeline('automatic-speech-recognition', model, {
+      dtype: 'q8', device: 'wasm',
+      progress_callback: d => { if (d.file && d.total) { files[d.file] = d; show(); } }
+    });
+    await pipe(new Float32Array(16000)); // Aufwärmen
+    asr = pipe; asrModel = model; $('mic').textContent = 'Spracherkennung bereit';
+    return pipe;
+  })().catch(e => { showWarn('Spracherkennung konnte nicht geladen werden (' + (e.message || e) + '). Prüfe die Internetverbindung und lade die Seite neu.'); throw e; })
+     .finally(() => { asrLoading = null; });
+  show();
+  return asrLoading;
+}
+let mic = null; // { stream, ctx, node, rate, onFrame }
+async function openMic() {
+  if (mic) return mic;
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(2048, 1, 1);
+  const m = { stream, ctx, node, rate: ctx.sampleRate, onFrame: null };
+  node.onaudioprocess = e => { const d = e.inputBuffer.getChannelData(0); m.onFrame?.(new Float32Array(d)); e.outputBuffer.getChannelData(0).fill(0); };
+  src.connect(node); node.connect(ctx.destination);
+  mic = m; return m;
+}
+function closeMic() {
+  if (!mic) return;
+  try { mic.node.disconnect(); mic.stream.getTracks().forEach(t => t.stop()); mic.ctx.close(); } catch (e) {}
+  mic = null;
+}
+function to16k(chunks, rate) {
+  const len = chunks.reduce((n, c) => n + c.length, 0), all = new Float32Array(len);
+  let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  const ratio = rate / 16000, out = new Float32Array(Math.floor(len / ratio));
+  for (let i = 0; i < out.length; i++) {
+    const a = Math.floor(i * ratio), b = Math.min(len, Math.floor((i + 1) * ratio)); let sum = 0;
+    for (let j = a; j < b; j++) sum += all[j]; out[i] = sum / Math.max(1, b - a);
+  }
+  // Lautstärke angleichen
+  let peak = 0; for (const v of out) peak = Math.max(peak, Math.abs(v));
+  if (peak > 0 && peak < 0.5) { const g = 0.5 / peak; for (let i = 0; i < out.length; i++) out[i] *= g; }
+  return out;
+}
+let noiseFloor = 0.005;
+function listenLocal(it, ms) {
+  return new Promise(async res => {
+    let finished = false;
+    const done = out => { if (finished) return; finished = true; clearTimeout(timer); cancelAnimationFrame(raf); if (mic) mic.onFrame = null; window.__abortListen = null; $('bar').style.width = '0'; res(out); };
+    window.__abortListen = () => done({ type: 'timeout', text: '' });
+    let m; try { m = await openMic(); } catch (e) { showWarn('Kein Zugriff aufs Mikrofon (' + (e.name || e) + '). In Safari über „aA“ > Website-Einstellungen > Mikrofon „Erlauben“ wählen.'); stop(); return done({ type: 'timeout', text: '' }); }
+    const t0 = performance.now(), frameMs = 2048 / m.rate * 1000;
+    let pre = [], chunks = [], speaking = false, onset = 0, loud = 0, quiet = 0, deadline = ms;
+    const timer = setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, ms);
+    let raf; const tick = () => { $('bar').style.width = Math.min(100, (performance.now() - t0) / ms * 100) + '%'; raf = requestAnimationFrame(tick); }; tick();
+    $('mic').textContent = 'Mikrofon an';
+    const finish = async () => {
+      m.onFrame = null; $('mic').textContent = 'erkenne …';
+      const audio = to16k(chunks, m.rate);
+      let text = '';
+      try { const out = await (await loadASR())(audio); text = (out.text || '').trim(); } catch (e) {}
+      if (finished) return;
+      $('heard').textContent = text ? '„' + text + '“' : '';
+      $('mic').textContent = '';
+      const t = onset / 1000;
+      if (/[a-z]/i.test(text)) {
+        if (matches(text, it)) return done({ type: 'answer', text, ok: true, t });
+        const c = command(text, it); if (c) return done({ type: 'cmd', cmd: c, text, t });
+        return done({ type: 'answer', text, ok: false, t });
+      }
+      // Nur Geräusch: weiter zuhören, falls noch Zeit ist
+      const left = ms - (performance.now() - t0);
+      if (left > 800) { chunks = []; pre = []; speaking = false; loud = quiet = 0; $('mic').textContent = 'Mikrofon an'; m.onFrame = onFrame; setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, left); }
+      else done({ type: 'timeout', text: '' });
+    };
+    const onFrame = d => {
+      let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
+      const rms = Math.sqrt(sum / d.length), now = performance.now() - t0;
+      const on = Math.max(noiseFloor * 3, 0.012), off = Math.max(noiseFloor * 2, 0.008);
+      if (!speaking) {
+        pre.push(d); if (pre.length > 8) pre.shift();
+        if (rms > on) { if (++loud >= 2) { speaking = true; onset = now - frameMs * 2; chunks = pre.slice(); $('mic').textContent = 'höre Sprache …'; } }
+        else { loud = 0; noiseFloor = noiseFloor * 0.95 + rms * 0.05; }
+      } else {
+        chunks.push(d);
+        quiet = rms < off ? quiet + frameMs : 0;
+        const len = now - onset;
+        if ((quiet > 700 && len > 300) || len > 5000) finish();
+      }
+    };
+    m.onFrame = onFrame;
+  });
+}
 
 // ---------- Ablauf ----------
 let running = false, current = null, forceKnown = false, forceSkip = false, wakeLock = null;
@@ -308,11 +428,11 @@ async function loop() {
     $('status').textContent = 'Frage';
     await settle(6000);
     if (!running) break;
-    await speak(it.de, 'de', () => { if (running) startRecognizer(); });
+    await speak(it.de, 'de', () => { if (running && S.engine === 'apple') startRecognizer(); });
     if (!running) break;
-    $('status').textContent = SR ? 'Ich höre zu …' : 'Denk nach …';
+    $('status').textContent = canListen() ? 'Ich höre zu …' : 'Denk nach …';
     forceKnown = forceSkip = false;
-    let r = await listen(it, S.wait * 1000);
+    let r = S.engine === 'local' ? (await wait(150), await listenLocal(it, S.wait * 1000)) : await listen(it, S.wait * 1000);
     if (!running) break;
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
     if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
@@ -330,22 +450,29 @@ async function loop() {
     } else {
       setStage('bad');
       $('status').textContent = r.type === 'cmd' ? 'Übersprungen' : (r.text ? 'Leider nicht' : 'Zeit abgelaufen');
-      if (SR && r.type !== 'cmd') await beep(false);
+      if (canListen() && r.type !== 'cmd') await beep(false);
       await speak(it.answers[0], 'en');
       await wait(300);
       await speak(it.answers[0], 'en'); // zweimal zum Einprägen
-      grade(it, SR ? 'wrong' : 'slow');
+      grade(it, canListen() ? 'wrong' : 'slow');
     }
     current = null;
     await wait(700);
   }
 }
+function canListen() { return S.engine === 'local' ? !!navigator.mediaDevices?.getUserMedia : !!SR; }
 async function start() {
-  $('warn').style.display = SR ? 'none' : 'block';
+  $('warn').style.display = canListen() ? 'none' : 'block';
   running = true; blocked = false;
   // Sprachausgabe in der Tipp-Geste freischalten (iOS)
   if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }
   $('go').textContent = 'Pause'; $('go').classList.add('run');
+  if (S.engine === 'local') {
+    try { await openMic(); } catch (e) { showWarn('Kein Zugriff aufs Mikrofon (' + (e.name || e) + '). In Safari über „aA“ > Website-Einstellungen > Mikrofon „Erlauben“ wählen.'); stop(); return; }
+    $('status').textContent = 'Lade Spracherkennung …';
+    try { await loadASR(); } catch (e) { stop(); return; }
+    if (!running) return;
+  }
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {}
   loop();
 }
@@ -355,6 +482,7 @@ function stop() {
   try { rec?.abort(); } catch (e) {} rec = null; $('mic').textContent = ''; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
   $('status').textContent = 'Pausiert'; $('bar').style.width = '0';
   window.__abortListen?.();
+  closeMic();
   try { speechSynthesis.cancel(); } catch (e) {}
   try { wakeLock?.release(); } catch (e) {} wakeLock = null;
 }
@@ -373,13 +501,18 @@ function renderStats() {
   $('sNew').textContent = neu; $('sLearn').textContent = learn; $('sGood').textContent = good; $('sToday').textContent = store.today;
 }
 function showWarn(t) { $('warn').textContent = t; $('warn').style.display = 'block'; }
-if (!SR) showWarn('Spracherkennung ist hier nicht verfügbar. Die App läuft im Hörmodus: Sie sagt das deutsche Wort, wartet und nennt dann die Lösung. Öffne die Seite in Safari, damit das Mikrofon genutzt wird.');
+if (!canListen()) showWarn('Spracherkennung ist hier nicht verfügbar. Die App läuft im Hörmodus: Sie sagt das deutsche Wort, wartet und nennt dann die Lösung. Öffne die Seite in Safari, damit das Mikrofon genutzt wird.');
 
 function bindRange(id, valId, key, fmt = v => v) {
   const el = $(id); el.value = S[key]; $(valId).textContent = fmt(S[key]);
   el.oninput = () => { S[key] = +el.value; $(valId).textContent = fmt(S[key]); save(); };
 }
 bindRange('tIn', 'tVal', 'wait'); bindRange('fIn', 'fVal', 'fast'); bindRange('rIn', 'rVal', 'rate', v => Math.round(v * 100) + ' %'); bindRange('nIn', 'nVal', 'newMax', v => ' ' + v);
+$('engIn').value = S.engine; $('modIn').value = S.model;
+$('engIn').onchange = e => { S.engine = e.target.value; save(); if (S.engine === 'local') loadASR().catch(() => {}); };
+$('modIn').onchange = e => { S.model = e.target.value; save(); if (S.engine === 'local') loadASR().catch(() => {}); };
+// Modell schon beim Öffnen laden (am besten im WLAN), danach liegt es im Speicher von Safari
+if (S.engine === 'local') loadASR().catch(() => {});
 $('vDe').onchange = e => { S.vDe = e.target.value; save(); };
 $('vEn').onchange = e => { S.vEn = e.target.value; save(); };
 $('setBtn').onclick = () => { if (running) stop(); loadVoices(); $('setDlg').showModal(); };
