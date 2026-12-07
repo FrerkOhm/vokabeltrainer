@@ -401,7 +401,7 @@ function listenLocal(it, ms) {
     if (mic) {
       const tr = mic.stream.getAudioTracks()[0];
       if (mic.ctx.state !== 'running') { try { await Promise.race([mic.ctx.resume(), wait(600)]); } catch (e) {} }
-      await wait(250);
+      await wait(100);
       const stale = performance.now() - mic.lastFrame > 400;
       if (!tr || tr.readyState !== 'live' || tr.muted || stale || mic.ctx.state !== 'running') {
         $('mic').textContent = 'Mikrofon wird neu verbunden …';
@@ -449,7 +449,7 @@ function listenLocal(it, ms) {
         chunks.push(d);
         quiet = rms < off ? quiet + frameMs : 0;
         const len = now - onset;
-        if ((quiet > 700 && len > 300) || len > 5000) finish();
+        if ((quiet > 550 && len > 300) || len > 5000) finish();
       }
     };
     m.onFrame = onFrame;
@@ -471,7 +471,7 @@ async function loop() {
     if (!running) break;
     $('status').textContent = canListen() ? 'Ich höre zu …' : 'Denk nach …';
     forceKnown = forceSkip = false;
-    let r = S.engine === 'local' ? (await wait(150), await listenLocal(it, S.wait * 1000)) : await listen(it, S.wait * 1000);
+    let r = S.engine === 'local' ? (await wait(80), await listenLocal(it, S.wait * 1000)) : await listen(it, S.wait * 1000);
     if (!running) break;
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
     if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
@@ -491,12 +491,12 @@ async function loop() {
       $('status').textContent = r.type === 'cmd' ? 'Übersprungen' : (r.text ? 'Leider nicht' : 'Zeit abgelaufen');
       if (canListen() && r.type !== 'cmd') await beep(false);
       await speak(it.answers[0], 'en');
-      await wait(300);
+      await wait(150);
       await speak(it.answers[0], 'en'); // zweimal zum Einprägen
       grade(it, canListen() ? 'wrong' : 'slow');
     }
     current = null;
-    await wait(700);
+    await wait(200);
   }
 }
 function canListen() { return S.engine === 'local' ? !!navigator.mediaDevices?.getUserMedia : !!SR; }
@@ -530,7 +530,11 @@ $('go').onclick = () => running ? stop() : start();
 $('skipBtn').onclick = () => { if (running) { forceSkip = true; window.__abortListen?.(); } else if (current) { $('en').textContent = current.answers[0]; speak(current.answers[0], 'en'); } };
 $('knowBtn').onclick = () => { if (running) { forceKnown = true; window.__abortListen?.(); } };
 $('repBtn').onclick = () => { const it = current; if (it && !running) speak(it.de, 'de'); };
+// Geht Safari in den Hintergrund: Übung pausieren und Mikrofon freigeben
+const toBackground = () => { if (running) stop(); else closeMic(); };
+window.addEventListener('pagehide', toBackground);
 document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'hidden') { toBackground(); return; }
   if (document.visibilityState === 'visible' && running && !wakeLock) { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {} }
 });
 
