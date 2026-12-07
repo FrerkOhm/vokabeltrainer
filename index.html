@@ -27,6 +27,11 @@ main{flex:1;display:flex;flex-direction:column;gap:14px}
 .status{font-size:14px;color:var(--mute);letter-spacing:.02em}
 .bar{position:absolute;left:0;bottom:0;height:6px;background:var(--blue);width:0}
 .lvlbox{height:8px;border-radius:4px;background:#0f1720;margin:4px auto 0;width:60%;overflow:hidden}#lvl{height:100%;width:0;background:var(--ok);transition:width .08s}
+body.listen{background:#ffd400;color:#111}html:has(body.listen){background:#ffd400}
+body.listen .stage,body.listen .row button,body.listen .stats div{background:#ffe866;color:#111}
+body.listen .de{color:#111}body.listen .en,body.listen .status,body.listen .heard,body.listen .stats span,body.listen .hint{color:#3a3000}
+body.listen #go{background:#111;color:#ffd400}
+html,body{transition:background-color .12s}
 .stage.ok{box-shadow:inset 0 0 0 3px var(--ok)}.stage.bad{box-shadow:inset 0 0 0 3px var(--bad)}
 #go{border:0;border-radius:22px;font-size:28px;font-weight:800;color:#0f1720;background:var(--ok);min-height:120px;width:100%}
 #go.run{background:var(--acc)}
@@ -97,8 +102,8 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
   </select>
   <label>Whisper-Modell</label>
   <select id="modIn">
-    <option value="Xenova/whisper-tiny.en">Klein und schnell (ca. 40 MB)</option>
-    <option value="Xenova/whisper-base.en">Genauer, langsamer (ca. 80 MB)</option>
+    <option value="Xenova/whisper-base.en">Genau (ca. 80 MB, empfohlen)</option>
+    <option value="Xenova/whisper-tiny.en">Klein und schnell, ungenauer (ca. 40 MB)</option>
   </select>
   <label>Deutsche Stimme</label><select id="vDe"></select>
   <label>Englische Stimme (US)</label><select id="vEn"></select>
@@ -137,10 +142,12 @@ let store = {};
 try { store = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) {}
 store.cards ??= {};
 store.step ??= 0;
-store.settings = Object.assign({ wait: 6, fast: 3, rate: 0.95, vDe: '', vEn: '', newMax: 25, engine: 'local', model: 'Xenova/whisper-tiny.en' }, store.settings || {});
+store.settings = Object.assign({ wait: 6, fast: 3, rate: 0.95, vDe: '', vEn: '', newMax: 25, engine: 'local', model: 'Xenova/whisper-base.en' }, store.settings || {});
 store.day ??= '';
 store.today ??= 0;
 const S = store.settings;
+// Einmalige Umstellung auf das genauere Modell (tiny verwechselt kurze Wörter zu oft)
+if (!S.modelV2) { S.model = 'Xenova/whisper-base.en'; S.modelV2 = 1; }
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) {} };
 const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
 if (store.day !== todayStr()) { store.day = todayStr(); store.today = 0; }
@@ -189,6 +196,13 @@ function lev(a, b) {
   for (let i = 1; i <= m; i++) { const c = [i]; for (let j = 1; j <= n; j++) c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = c; }
   return p[n];
 }
+// Grober Lautschlüssel: ähnlich klingende Laute zusammenfassen, Vokale weglassen
+function phon(s) {
+  s = s.replace(/[^a-z]/g, '').replace(/ph/g, 'f').replace(/ck|q|c(?=[aou])/g, 'k').replace(/c/g, 's').replace(/x/g, 'ks')
+       .replace(/[bp]/g, 'p').replace(/[dt]/g, 't').replace(/[gkj]/g, 'k').replace(/[fv]/g, 'f').replace(/[sz]/g, 's').replace(/[mn]/g, 'n')
+       .replace(/w(?=[^aeiouy]|$)|h(?=[^aeiouy]|$)/g, '');
+  return s[0] + s.slice(1).replace(/[aeiouy]/g, '').replace(/(.)\1+/g, '$1');
+}
 function matches(heard, it) {
   const h = core(norm(heard)); if (!h) return false;
   return it.answers.some(a => {
@@ -198,6 +212,8 @@ function matches(heard, it) {
     const tol = t.length <= 4 ? 1 : Math.ceil(t.length * 0.2);
     if (lev(h, t) <= tol) return true;
     // Wortweise: Ende des Gehörten mit Antwort vergleichen (z. B. "uh i think probably")
+    // Ähnlich klingend (z. B. kleine Erkennungsfehler bei längeren Antworten)
+    if (t.length >= 6) { const pt = phon(t), ph = phon(h); if (pt.length >= 3 && ph === pt) return true; }
     const hw = h.split(' '), tw = t.split(' ');
     if (hw.length > tw.length && lev(hw.slice(-tw.length).join(' '), t) <= tol) return true;
     return false;
@@ -301,7 +317,7 @@ function listen(it, ms) {
     let finished = false, last = '';
     const t0 = performance.now();
     const done = out => {
-      if (finished) return; finished = true; clearTimeout(timer); cancelAnimationFrame(raf);
+      if (finished) return; finished = true; listening(false); clearTimeout(timer); cancelAnimationFrame(raf);
       onHeard = null; window.__abortListen = null; $('bar').style.width = '0'; res(out);
     };
     onHeard = () => {
@@ -319,6 +335,7 @@ function listen(it, ms) {
     const timer = setTimeout(() => done({ type: last ? 'answer' : 'timeout', text: last, ok: false, t: ms / 1000 }), ms);
     let raf; const tick = () => { $('bar').style.width = Math.min(100, (performance.now() - t0) / ms * 100) + '%'; raf = requestAnimationFrame(tick); }; tick();
     window.__abortListen = () => done({ type: 'timeout', text: '' });
+    listening(true);
     onHeard();
   });
 }
@@ -366,21 +383,23 @@ function unlockAudio() {
 }
 async function openMic() {
   if (mic) return mic;
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
   unlockAudio();
   const ctx = actx;
   try { await Promise.race([ctx.resume(), wait(1500)]); } catch (e) {}
   if (ctx.state !== 'running') showWarn('Audio ist blockiert (Status: ' + ctx.state + '). Tippe auf Pause und dann auf Weiter.');
   const src = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(2048, 1, 1);
-  const m = { stream, ctx, node, src, rate: ctx.sampleRate, onFrame: null, lastFrame: 0 };
+  const m = { stream, ctx, node, src, rate: ctx.sampleRate, onFrame: null, lastFrame: 0, ring: [] };
   node.onaudioprocess = e => {
     m.lastFrame = performance.now();
     const d = e.inputBuffer.getChannelData(0);
     let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
     m.level = Math.sqrt(sum / d.length);
     $('lvl').style.width = Math.min(100, m.level * 800) + '%';
-    m.onFrame?.(new Float32Array(d)); e.outputBuffer.getChannelData(0).fill(0);
+    const f = new Float32Array(d);
+    m.ring.push(f); if (m.ring.length > 12) m.ring.shift(); // ca. 0,5 s Vorlauf, damit der Wortanfang nicht fehlt
+    m.onFrame?.(f); e.outputBuffer.getChannelData(0).fill(0);
   };
   src.connect(node); node.connect(ctx.destination);
   mic = m; return m;
@@ -401,19 +420,20 @@ function to16k(chunks, rate) {
   // Lautstärke angleichen
   let peak = 0; for (const v of out) peak = Math.max(peak, Math.abs(v));
   if (peak > 0 && peak < 0.5) { const g = 0.5 / peak; for (let i = 0; i < out.length; i++) out[i] *= g; }
-  return out;
+  // Stille davor und danach hilft Whisper bei sehr kurzen Wörtern
+  const padded = new Float32Array(out.length + 4000 + 6400); padded.set(out, 4000);
+  return padded;
 }
 let noiseFloor = 0.005;
 function listenLocal(it, ms) {
   return new Promise(async res => {
     let finished = false;
-    const done = out => { if (finished) return; finished = true; clearTimeout(timer); cancelAnimationFrame(raf); if (mic) mic.onFrame = null; window.__abortListen = null; $('bar').style.width = '0'; res(out); };
+    const done = out => { if (finished) return; finished = true; listening(false); clearTimeout(timer); cancelAnimationFrame(raf); if (mic) mic.onFrame = null; window.__abortListen = null; $('bar').style.width = '0'; res(out); };
     window.__abortListen = () => done({ type: 'timeout', text: '' });
     // Nach dem Vorlesen prüfen, ob das Mikrofon noch Daten liefert; sonst neu öffnen
     if (mic) {
       const tr = mic.stream.getAudioTracks()[0];
       if (mic.ctx.state !== 'running') { try { await Promise.race([mic.ctx.resume(), wait(600)]); } catch (e) {} }
-      await wait(100);
       const stale = performance.now() - mic.lastFrame > 400;
       if (!tr || tr.readyState !== 'live' || tr.muted || stale || mic.ctx.state !== 'running') {
         $('mic').textContent = 'Mikrofon wird neu verbunden …';
@@ -425,12 +445,13 @@ function listenLocal(it, ms) {
     if (m.ctx.state !== 'running') { try { await Promise.race([m.ctx.resume(), wait(800)]); } catch (e) {} }
     if (m.ctx.state !== 'running') $('heard').textContent = 'Audio-Status: ' + m.ctx.state;
     const t0 = performance.now(), frameMs = 2048 / m.rate * 1000;
-    let pre = [], chunks = [], speaking = false, onset = 0, loud = 0, quiet = 0, deadline = ms;
+    let pre = m.ring.slice(-6), chunks = [], speaking = false, onset = 0, loud = 0, quiet = 0, deadline = ms;
+    listening(true);
     const timer = setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, ms);
     let raf; const tick = () => { $('bar').style.width = Math.min(100, (performance.now() - t0) / ms * 100) + '%'; raf = requestAnimationFrame(tick); }; tick();
     $('mic').textContent = 'Mikrofon an';
     const finish = async () => {
-      m.onFrame = null; $('mic').textContent = 'erkenne …';
+      m.onFrame = null; $('mic').textContent = 'erkenne …'; listening(false);
       const audio = to16k(chunks, m.rate);
       let text = '';
       try { const out = await (await loadASR())(audio); text = (out.text || '').trim(); }
@@ -446,7 +467,7 @@ function listenLocal(it, ms) {
       }
       // Nur Geräusch: weiter zuhören, falls noch Zeit ist
       const left = ms - (performance.now() - t0);
-      if (left > 800) { chunks = []; pre = []; speaking = false; loud = quiet = 0; $('mic').textContent = 'Mikrofon an'; m.onFrame = onFrame; setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, left); }
+      if (left > 800) { listening(true); chunks = []; pre = []; speaking = false; loud = quiet = 0; $('mic').textContent = 'Mikrofon an'; m.onFrame = onFrame; setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, left); }
       else done({ type: 'timeout', text: '' });
     };
     const onFrame = d => {
@@ -455,7 +476,7 @@ function listenLocal(it, ms) {
       const on = Math.max(noiseFloor * 3, 0.012), off = Math.max(noiseFloor * 2, 0.008);
       if (!speaking) {
         pre.push(d); if (pre.length > 8) pre.shift();
-        if (rms > on) { if (++loud >= 2) { speaking = true; onset = now - frameMs * 2; chunks = pre.slice(); $('mic').textContent = 'höre Sprache …'; } }
+        if (rms > on) { speaking = true; onset = Math.max(0, now - frameMs); chunks = pre.slice(); $('mic').textContent = 'höre Sprache …'; }
         else { loud = 0; noiseFloor = noiseFloor * 0.95 + rms * 0.05; }
       } else {
         chunks.push(d);
@@ -470,6 +491,8 @@ function listenLocal(it, ms) {
 
 // ---------- Ablauf ----------
 let running = false, current = null, forceKnown = false, forceSkip = false, wakeLock = null;
+// Großflächiges Signal fürs Augenwinkel: ganzer Bildschirm gelb, solange die App zuhört
+function listening(on) { document.body.classList.toggle('listen', !!on); }
 function setStage(cls) { $('stage').className = 'stage' + (cls ? ' ' + cls : ''); }
 function show(it) { $('de').textContent = it.de; $('en').textContent = ''; $('heard').textContent = ''; setStage(''); }
 async function loop() {
@@ -483,7 +506,7 @@ async function loop() {
     if (!running) break;
     $('status').textContent = canListen() ? 'Ich höre zu …' : 'Denk nach …';
     forceKnown = forceSkip = false;
-    let r = S.engine === 'local' ? (await wait(80), await listenLocal(it, S.wait * 1000)) : await listen(it, S.wait * 1000);
+    let r = S.engine === 'local' ? (await listenLocal(it, S.wait * 1000)) : await listen(it, S.wait * 1000);
     if (!running) break;
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
     if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
@@ -526,7 +549,7 @@ async function start() {
   loop();
 }
 function stop() {
-  running = false;
+  running = false; listening(false);
   // Beim Beenden das Mikrofon sofort abschalten (Neustart kommt ohnehin erst per Tipp)
   try { rec?.abort(); } catch (e) {} rec = null; $('mic').textContent = ''; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
   $('status').textContent = 'Pausiert'; $('bar').style.width = '0';
