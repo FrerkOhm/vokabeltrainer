@@ -26,6 +26,7 @@ main{flex:1;display:flex;flex-direction:column;gap:14px}
 .heard{color:var(--mute);font-size:15px;min-height:1.4em}
 .status{font-size:14px;color:var(--mute);letter-spacing:.02em}
 .bar{position:absolute;left:0;bottom:0;height:6px;background:var(--blue);width:0}
+.lvlbox{height:8px;border-radius:4px;background:#0f1720;margin:4px auto 0;width:60%;overflow:hidden}#lvl{height:100%;width:0;background:var(--ok);transition:width .08s}
 .stage.ok{box-shadow:inset 0 0 0 3px var(--ok)}.stage.bad{box-shadow:inset 0 0 0 3px var(--bad)}
 #go{border:0;border-radius:22px;font-size:28px;font-weight:800;color:#0f1720;background:var(--ok);min-height:120px;width:100%}
 #go.run{background:var(--acc)}
@@ -63,6 +64,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <div class="en" id="en"></div>
     <div class="heard" id="heard"></div>
     <div class="status" id="mic"></div>
+    <div class="lvlbox"><div id="lvl"></div></div>
     <div class="bar" id="bar"></div>
   </div>
   <button id="go">Start</button>
@@ -321,6 +323,7 @@ function loadASR() {
     $('mic').textContent = t ? 'Lade Spracherkennung … ' + Math.round(l / t * 100) + ' %' : 'Lade Spracherkennung …';
   };
   asrLoading = (async () => {
+    $('warn').style.display = 'none';
     const T = await import(TF_URL);
     T.env.allowLocalModels = false;
     const model = S.model;
@@ -331,28 +334,40 @@ function loadASR() {
     await pipe(new Float32Array(16000)); // Aufwärmen
     asr = pipe; asrModel = model; $('mic').textContent = 'Spracherkennung bereit';
     return pipe;
-  })().catch(e => { showWarn('Spracherkennung konnte nicht geladen werden (' + (e.message || e) + '). Prüfe die Internetverbindung und lade die Seite neu.'); throw e; })
+  })().catch(e => { $('mic').textContent = ''; showWarn('Spracherkennung konnte nicht geladen werden (' + (e.message || e) + '). Prüfe die Internetverbindung und lade die Seite neu.'); throw e; })
      .finally(() => { asrLoading = null; });
   show();
   return asrLoading;
 }
-let mic = null; // { stream, ctx, node, rate, onFrame }
+let mic = null, actx = null; // { stream, ctx, node, rate, onFrame }
+// iOS gibt einen AudioContext nur frei, wenn er direkt im Tipp erzeugt bzw. fortgesetzt wird
+function unlockAudio() {
+  try { actx ??= new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {}
+}
 async function openMic() {
   if (mic) return mic;
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  await ctx.resume();
+  unlockAudio();
+  const ctx = actx;
+  try { await Promise.race([ctx.resume(), wait(1500)]); } catch (e) {}
+  if (ctx.state !== 'running') showWarn('Audio ist blockiert (Status: ' + ctx.state + '). Tippe auf Pause und dann auf Weiter.');
   const src = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(2048, 1, 1);
   const m = { stream, ctx, node, rate: ctx.sampleRate, onFrame: null };
-  node.onaudioprocess = e => { const d = e.inputBuffer.getChannelData(0); m.onFrame?.(new Float32Array(d)); e.outputBuffer.getChannelData(0).fill(0); };
+  node.onaudioprocess = e => {
+    const d = e.inputBuffer.getChannelData(0);
+    let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
+    m.level = Math.sqrt(sum / d.length);
+    $('lvl').style.width = Math.min(100, m.level * 800) + '%';
+    m.onFrame?.(new Float32Array(d)); e.outputBuffer.getChannelData(0).fill(0);
+  };
   src.connect(node); node.connect(ctx.destination);
   mic = m; return m;
 }
 function closeMic() {
   if (!mic) return;
-  try { mic.node.disconnect(); mic.stream.getTracks().forEach(t => t.stop()); mic.ctx.close(); } catch (e) {}
-  mic = null;
+  try { mic.node.disconnect(); mic.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  mic = null; $('lvl').style.width = '0';
 }
 function to16k(chunks, rate) {
   const len = chunks.reduce((n, c) => n + c.length, 0), all = new Float32Array(len);
@@ -374,6 +389,8 @@ function listenLocal(it, ms) {
     const done = out => { if (finished) return; finished = true; clearTimeout(timer); cancelAnimationFrame(raf); if (mic) mic.onFrame = null; window.__abortListen = null; $('bar').style.width = '0'; res(out); };
     window.__abortListen = () => done({ type: 'timeout', text: '' });
     let m; try { m = await openMic(); } catch (e) { showWarn('Kein Zugriff aufs Mikrofon (' + (e.name || e) + '). In Safari über „aA“ > Website-Einstellungen > Mikrofon „Erlauben“ wählen.'); stop(); return done({ type: 'timeout', text: '' }); }
+    if (m.ctx.state !== 'running') { try { await Promise.race([m.ctx.resume(), wait(800)]); } catch (e) {} }
+    if (m.ctx.state !== 'running') $('heard').textContent = 'Audio-Status: ' + m.ctx.state;
     const t0 = performance.now(), frameMs = 2048 / m.rate * 1000;
     let pre = [], chunks = [], speaking = false, onset = 0, loud = 0, quiet = 0, deadline = ms;
     const timer = setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, ms);
@@ -383,7 +400,8 @@ function listenLocal(it, ms) {
       m.onFrame = null; $('mic').textContent = 'erkenne …';
       const audio = to16k(chunks, m.rate);
       let text = '';
-      try { const out = await (await loadASR())(audio); text = (out.text || '').trim(); } catch (e) {}
+      try { const out = await (await loadASR())(audio); text = (out.text || '').trim(); }
+      catch (e) { showWarn('Fehler bei der Erkennung: ' + (e.message || e)); }
       if (finished) return;
       $('heard').textContent = text ? '„' + text + '“' : '';
       $('mic').textContent = '';
@@ -466,6 +484,7 @@ async function start() {
   running = true; blocked = false;
   // Sprachausgabe in der Tipp-Geste freischalten (iOS)
   if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }
+  if (S.engine === 'local') unlockAudio();
   $('go').textContent = 'Pause'; $('go').classList.add('run');
   if (S.engine === 'local') {
     try { await openMic(); } catch (e) { showWarn('Kein Zugriff aufs Mikrofon (' + (e.name || e) + '). In Safari über „aA“ > Website-Einstellungen > Mikrofon „Erlauben“ wählen.'); stop(); return; }
