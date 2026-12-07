@@ -106,9 +106,17 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
   <input type="range" id="nIn" min="5" max="60" step="5"><b id="nVal"></b>
   <div class="btns">
     <button id="testBtn">Stimmen testen</button>
+    <button id="micTestBtn">Mikrofon-Test</button>
     <button class="danger" id="resetBtn">Fortschritt löschen</button>
     <button id="closeSet">Fertig</button>
   </div>
+</dialog>
+
+<dialog id="diagDlg">
+  <h2>Mikrofon-Test</h2>
+  <p style="font-size:15px;color:var(--mute);margin:0 0 8px">Sprich 5 Sekunden lang laut, z. B. zählen. Danach bitte einen Screenshot schicken.</p>
+  <pre id="diag" style="white-space:pre-wrap;font-size:13px;background:#0f1720;padding:10px;border-radius:10px;min-height:200px;user-select:text;-webkit-user-select:text"></pre>
+  <div class="btns"><button id="closeDiag">Schließen</button></div>
 </dialog>
 
 <dialog id="listDlg">
@@ -512,6 +520,45 @@ $('repBtn').onclick = () => { const it = current; if (it && !running) speak(it.d
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'visible' && running && !wakeLock) { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {} }
 });
+
+// ---------- Mikrofon-Test ----------
+$('micTestBtn').onclick = () => {
+  if (running) stop();
+  $('setDlg').close();
+  // Alles Folgende beginnt synchron im Tipp
+  let ctx = null; try { ctx = new (window.AudioContext || window.webkitAudioContext)(); ctx.resume(); } catch (e) {}
+  $('diagDlg').showModal();
+  const L = []; const log = t => { L.push(t); $('diag').textContent = L.join('\n'); };
+  log('Browser: ' + navigator.userAgent.replace(/.*(iPhone OS [\d_]+).*(Version\/[\d.]+)?.*/, '$1 $2'));
+  log('Modus: ' + location.href.split('?')[0] + (navigator.standalone ? ' (Homescreen)' : ' (Safari)'));
+  log('AudioContext direkt: ' + (ctx ? ctx.state + ', ' + ctx.sampleRate + ' Hz' : 'fehlt'));
+  navigator.mediaDevices.getUserMedia({ audio: true }).then(async stream => {
+    const tr = stream.getAudioTracks()[0];
+    log('Mikrofon: ' + (tr ? tr.label + ' | ' + tr.readyState + ' | muted=' + tr.muted + ' | enabled=' + tr.enabled : 'keine Spur'));
+    try { await Promise.race([ctx.resume(), wait(1000)]); } catch (e) {}
+    log('AudioContext nach Freigabe: ' + ctx.state);
+    // Weg A: ScriptProcessor
+    let aFrames = 0, aMax = 0;
+    const src = ctx.createMediaStreamSource(stream);
+    const sp = ctx.createScriptProcessor(2048, 1, 1);
+    sp.onaudioprocess = e => { aFrames++; const d = e.inputBuffer.getChannelData(0); for (let i = 0; i < d.length; i += 8) aMax = Math.max(aMax, Math.abs(d[i])); };
+    src.connect(sp); sp.connect(ctx.destination);
+    // Weg B: AnalyserNode
+    const an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an);
+    const buf = new Float32Array(an.fftSize); let bMax = 0, bPolls = 0;
+    const iv = setInterval(() => { an.getFloatTimeDomainData(buf); bPolls++; for (const v of buf) bMax = Math.max(bMax, Math.abs(v)); }, 50);
+    // Weg C: MediaRecorder
+    let cBytes = 0, cType = '';
+    let mr = null; try { mr = new MediaRecorder(stream); cType = mr.mimeType; mr.ondataavailable = e => cBytes += e.data.size; mr.start(500); } catch (e) { cType = 'Fehler: ' + e.message; }
+    for (let s = 1; s <= 5; s++) { await wait(1000); log(s + ' s: A Frames=' + aFrames + ' Pegel=' + aMax.toFixed(3) + ' | B Pegel=' + bMax.toFixed(3) + ' | C Bytes=' + cBytes + ' | ctx=' + ctx.state + ' | muted=' + tr.muted); }
+    clearInterval(iv); try { mr?.stop(); } catch (e) {}
+    await wait(600);
+    log('MediaRecorder: ' + cType + ', ' + cBytes + ' Bytes');
+    stream.getTracks().forEach(t => t.stop()); try { ctx.close(); } catch (e) {}
+    log('Fertig.');
+  }).catch(e => log('getUserMedia Fehler: ' + e.name + ' ' + e.message));
+};
+$('closeDiag').onclick = () => $('diagDlg').close();
 
 // ---------- Anzeige ----------
 function renderStats() {
