@@ -114,7 +114,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
 
 <dialog id="diagDlg">
   <h2>Mikrofon-Test</h2>
-  <p style="font-size:15px;color:var(--mute);margin:0 0 8px">Sprich 5 Sekunden lang laut, z. B. zählen. Danach bitte einen Screenshot schicken.</p>
+  <p style="font-size:15px;color:var(--mute);margin:0 0 8px">Zähle laut, bis „Fertig.“ erscheint (ca. 20 Sekunden, mit einer kurzen Ansage dazwischen). Danach bitte einen Screenshot schicken.</p>
   <pre id="diag" style="white-space:pre-wrap;font-size:13px;background:#0f1720;padding:10px;border-radius:10px;min-height:200px;user-select:text;-webkit-user-select:text"></pre>
   <div class="btns"><button id="closeDiag">Schließen</button></div>
 </dialog>
@@ -361,8 +361,9 @@ async function openMic() {
   if (ctx.state !== 'running') showWarn('Audio ist blockiert (Status: ' + ctx.state + '). Tippe auf Pause und dann auf Weiter.');
   const src = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(2048, 1, 1);
-  const m = { stream, ctx, node, rate: ctx.sampleRate, onFrame: null };
+  const m = { stream, ctx, node, src, rate: ctx.sampleRate, onFrame: null, lastFrame: 0 };
   node.onaudioprocess = e => {
+    m.lastFrame = performance.now();
     const d = e.inputBuffer.getChannelData(0);
     let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
     m.level = Math.sqrt(sum / d.length);
@@ -374,7 +375,7 @@ async function openMic() {
 }
 function closeMic() {
   if (!mic) return;
-  try { mic.node.disconnect(); mic.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  try { mic.node.onaudioprocess = null; mic.src.disconnect(); mic.node.disconnect(); mic.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
   mic = null; $('lvl').style.width = '0';
 }
 function to16k(chunks, rate) {
@@ -396,6 +397,18 @@ function listenLocal(it, ms) {
     let finished = false;
     const done = out => { if (finished) return; finished = true; clearTimeout(timer); cancelAnimationFrame(raf); if (mic) mic.onFrame = null; window.__abortListen = null; $('bar').style.width = '0'; res(out); };
     window.__abortListen = () => done({ type: 'timeout', text: '' });
+    // Nach dem Vorlesen prüfen, ob das Mikrofon noch Daten liefert; sonst neu öffnen
+    if (mic) {
+      const tr = mic.stream.getAudioTracks()[0];
+      if (mic.ctx.state !== 'running') { try { await Promise.race([mic.ctx.resume(), wait(600)]); } catch (e) {} }
+      await wait(250);
+      const stale = performance.now() - mic.lastFrame > 400;
+      if (!tr || tr.readyState !== 'live' || tr.muted || stale || mic.ctx.state !== 'running') {
+        $('mic').textContent = 'Mikrofon wird neu verbunden …';
+        closeMic();
+        if (actx && actx.state !== 'running') { try { actx.close(); } catch (e) {} actx = null; }
+      }
+    }
     let m; try { m = await openMic(); } catch (e) { showWarn('Kein Zugriff aufs Mikrofon (' + (e.name || e) + '). In Safari über „aA“ > Website-Einstellungen > Mikrofon „Erlauben“ wählen.'); stop(); return done({ type: 'timeout', text: '' }); }
     if (m.ctx.state !== 'running') { try { await Promise.race([m.ctx.resume(), wait(800)]); } catch (e) {} }
     if (m.ctx.state !== 'running') $('heard').textContent = 'Audio-Status: ' + m.ctx.state;
@@ -554,7 +567,24 @@ $('micTestBtn').onclick = () => {
     clearInterval(iv); try { mr?.stop(); } catch (e) {}
     await wait(600);
     log('MediaRecorder: ' + cType + ', ' + cBytes + ' Bytes');
-    stream.getTracks().forEach(t => t.stop()); try { ctx.close(); } catch (e) {}
+    // Phase 2: Vorlesen, während das Mikrofon läuft
+    log('--- Jetzt liest die App vor. Danach bitte wieder zählen. ---');
+    await speak('Eins, zwei, drei. Jetzt bitte zählen.', 'de');
+    let f0 = aFrames; aMax = 0;
+    for (let s = 1; s <= 4; s++) { await wait(1000); log('nach Vorlesen ' + s + ' s: Frames +' + (aFrames - f0) + ' Pegel=' + aMax.toFixed(3) + ' | ctx=' + ctx.state + ' | Spur=' + tr.readyState + ' muted=' + tr.muted); }
+    // Phase 3: Mikrofon neu öffnen
+    stream.getTracks().forEach(t => t.stop()); try { src.disconnect(); sp.disconnect(); } catch (e) {}
+    try {
+      const st2 = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (ctx.state !== 'running') { try { await Promise.race([ctx.resume(), wait(1000)]); } catch (e) {} }
+      const s2 = ctx.createMediaStreamSource(st2), p2 = ctx.createScriptProcessor(2048, 1, 1);
+      let fr = 0, mx = 0; p2.onaudioprocess = e => { fr++; const d = e.inputBuffer.getChannelData(0); for (let i = 0; i < d.length; i += 8) mx = Math.max(mx, Math.abs(d[i])); };
+      s2.connect(p2); p2.connect(ctx.destination);
+      log('--- Mikrofon neu geöffnet, bitte weiter zählen ---');
+      for (let s = 1; s <= 3; s++) { await wait(1000); log('neu ' + s + ' s: Frames=' + fr + ' Pegel=' + mx.toFixed(3) + ' | ctx=' + ctx.state); }
+      st2.getTracks().forEach(t => t.stop());
+    } catch (e) { log('Neu öffnen fehlgeschlagen: ' + e.name + ' ' + e.message); }
+    try { ctx.close(); } catch (e) {}
     log('Fertig.');
   }).catch(e => log('getUserMedia Fehler: ' + e.name + ' ' + e.message));
 };
