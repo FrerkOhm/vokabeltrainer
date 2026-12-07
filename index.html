@@ -248,7 +248,19 @@ function speak(text, lang, onEndSync) {
 
 // ---------- Rückmeldung ----------
 // Keine Web-Audio-Töne: abgespielte Medien legen auf iOS die Spracherkennung lahm (WebKit-Bug 321436).
-function beep(ok) { return speak(ok ? 'Richtig' : 'Nein', 'de'); }
+// Im Whisper-Modus läuft ohnehin ein AudioContext fürs Mikrofon: dort kurze Töne, sonst gesprochen.
+function beep(ok) {
+  const ctx = S.engine === 'local' && mic?.ctx?.state === 'running' ? mic.ctx : null;
+  if (!ctx) return speak(ok ? 'Richtig' : 'Nein', 'de');
+  try {
+    const o = ctx.createOscillator(), g = ctx.createGain(), t0 = ctx.currentTime;
+    o.type = 'sine'; o.frequency.value = ok ? 1175 : 330;
+    const dur = ok ? 0.09 : 0.18;
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.4, t0 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(ctx.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+    return wait(ok ? 60 : 200);
+  } catch (e) { return Promise.resolve(); }
+}
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- Spracherkennung ----------
@@ -483,8 +495,7 @@ async function loop() {
     if (r.type === 'answer' && r.ok) {
       const fast = r.t <= S.fast;
       setStage('ok'); $('status').textContent = fast ? 'Richtig, sitzt!' : 'Richtig';
-      await beep(true);
-      if (!fast) await speak(it.answers[0], 'en');
+      await beep(true); // richtig: nur kurzer Piep, sofort weiter
       grade(it, fast ? 'fast' : 'slow');
     } else {
       setStage('bad');
