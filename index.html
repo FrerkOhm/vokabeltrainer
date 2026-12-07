@@ -310,7 +310,7 @@ $('stage').onclick = () => {
 // ---------- Lokale Spracherkennung (Whisper auf dem Gerät) ----------
 // Umgeht Apples Spracherkennung komplett: Mikrofon per getUserMedia, Sprache per Lautstärke erkennen,
 // das Gesprochene mit Whisper direkt im Browser in Text umwandeln. Nichts verlässt das iPhone.
-const TF_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.web.min.js';
+const TF_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
 let asr = null, asrModel = '', asrLoading = null;
 function loadASR() {
   if (asr && asrModel === S.model) return Promise.resolve(asr);
