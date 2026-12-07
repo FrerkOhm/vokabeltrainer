@@ -502,8 +502,6 @@ async function loop() {
       $('status').textContent = r.type === 'cmd' ? 'Übersprungen' : (r.text ? 'Leider nicht' : 'Zeit abgelaufen');
       if (canListen() && r.type !== 'cmd') await beep(false);
       await speak(it.answers[0], 'en');
-      await wait(150);
-      await speak(it.answers[0], 'en'); // zweimal zum Einprägen
       grade(it, canListen() ? 'wrong' : 'slow');
     }
     current = null;
