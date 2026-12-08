@@ -313,19 +313,26 @@ function speak(text, lang, onEndSync) {
     const v = voiceFor(lang === 'de' ? 'de' : 'en-US', lang === 'de' ? S.vDe : S.vEn); if (v) u.voice = v;
     u.rate = S.rate;
     const est = 1500 + text.length * 150 / S.rate;
-    u.onstart = () => {
-      if (done || token !== ttsToken) return;
-      started = true; clearTimeout(startTimer); dlog('TTS start: ' + text);
-      endTimer = setTimeout(() => { if (!speechSynthesis.speaking) fin('Zeitgrenze'); else endTimer = setTimeout(() => fin('Zeitgrenze 2'), 4000); }, est);
+    // Statt auf (manchmal verspätete) Ereignisse zu warten, alle 120 ms nachsehen, ob iOS noch spricht
+    const t0 = performance.now();
+    let quietSince = 0, retried = false;
+    const poll = () => {
+      if (done) return;
+      const busy = speechSynthesis.speaking || speechSynthesis.pending;
+      if (!started && speechSynthesis.speaking && performance.now() - t0 > 250) { started = true; dlog('TTS läuft: ' + text); }
+      if (started) {
+        if (!busy) { if (!quietSince) quietSince = performance.now(); else if (performance.now() - quietSince > 120) return fin('fertig'); }
+        else quietSince = 0;
+      } else if (!retried && !busy && performance.now() - t0 > 1200) {
+        // Ansage ist wirklich verloren (nichts spricht, nichts wartet): gefahrlos noch einmal versuchen
+        retried = true; dlog('TTS verloren, neuer Versuch'); try { speechSynthesis.speak(u); } catch (e) {}
+      } else if (performance.now() - t0 > 3000 + est) return fin('kein Start');
+      endTimer = setTimeout(poll, 120);
     };
-    u.onend = () => { if (token === ttsToken) setTimeout(() => fin('onend'), 60); };
+    u.onstart = () => { if (!done && token === ttsToken && !started) { started = true; dlog('TTS start: ' + text); } };
+    u.onend = () => { if (token === ttsToken) fin('onend'); };
     u.onerror = e => { if (token === ttsToken) fin('Fehler ' + e.error); };
-    // Meldet iOS gar keinen Start: nach einer Weile weitermachen, aber nur, wenn wirklich nichts spricht
-    startTimer = setTimeout(function chk() {
-      if (done || started) return;
-      if (speechSynthesis.speaking) { dlog('TTS spricht ohne Start-Meldung'); started = true; endTimer = setTimeout(function w() { if (!speechSynthesis.speaking) fin('ohne onend'); else endTimer = setTimeout(w, 200); }, 300); return; }
-      fin('kein Start');
-    }, 3000 + est);
+    endTimer = setTimeout(poll, 120);
     dlog('TTS ' + lang + ': ' + text);
     speechSynthesis.speak(u);
   });
