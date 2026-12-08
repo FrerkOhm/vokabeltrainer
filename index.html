@@ -32,6 +32,11 @@ body.listen .stage,body.listen .row button,body.listen .stats div{background:#ff
 body.listen .de{color:#111}body.listen .en,body.listen .status,body.listen .heard,body.listen .stats span,body.listen .hint{color:#3a3000}
 body.listen #go{background:#111;color:#ffd400}
 html,body{transition:background-color .12s}
+body.f-ok{background:#1fae5b}html:has(body.f-ok){background:#1fae5b}
+body.f-part{background:#ff8a00}html:has(body.f-part){background:#ff8a00}
+body.f-bad{background:#c8322b}html:has(body.f-bad){background:#c8322b}
+body.f-ok .stage,body.f-part .stage,body.f-bad .stage{background:#0006}
+.stage.part{box-shadow:inset 0 0 0 3px #ff8a00}
 .stage.ok{box-shadow:inset 0 0 0 3px var(--ok)}.stage.bad{box-shadow:inset 0 0 0 3px var(--bad)}
 #go{border:0;border-radius:22px;font-size:28px;font-weight:800;color:#0f1720;background:var(--ok);min-height:120px;width:100%}
 #go.run{background:var(--acc)}
@@ -135,7 +140,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
 {
 const $ = id => document.getElementById(id);
 const KEY = 'vt-auto-v1';
-const INTERVALS = [3, 7, 18, 45, 110, 260, 600]; // Abstand in Abfragen je Stufe
+const INTERVALS = [6, 15, 40, 100, 250, 600, 1500]; // Abstand in Abfragen je Stufe
 
 // ---------- Zustand ----------
 let store = {};
@@ -156,26 +161,37 @@ const items = WORDS.map(([de, en, cat], i) => ({ id: de, de, answers: en.split('
 const card = it => store.cards[it.id];
 
 // ---------- Auswahl des nächsten Worts ----------
-let newThisSession = 0, lastId = null;
+// Verteiltes Wiederholen mit gemischter Reihenfolge:
+// - Ein aktiver Pool von bis zu POOL Wörtern im Lernen; neue Wörter kommen laufend dazu, solange der Pool nicht voll ist.
+// - Fällige Wörter kommen dran, aber nicht stur in Listen-Reihenfolge (zufällig unter den am längsten fälligen).
+// - Falsche Wörter kommen nach ein paar anderen wieder, nicht sofort.
+// - Neue Wörter werden zufällig aus allen Kategorien gezogen.
+const POOL = 15;
+let newThisSession = 0, lastId = null, recent = [];
 function pickNext() {
   const step = store.step;
-  const due = items.filter(it => card(it) && card(it).due <= step && it.id !== lastId)
-    .sort((a, b) => card(a).due - card(b).due || card(a).box - card(b).box);
-  if (due.length) return due[0];
-  if (newThisSession < S.newMax) {
-    const fresh = items.find(it => !card(it));
-    if (fresh) return fresh;
-  }
-  const seen = items.filter(it => card(it) && it.id !== lastId).sort((a, b) => card(a).due - card(b).due);
-  return seen[0] || items[0];
+  const avoid = id => id === lastId || recent.includes(id);
+  const seen = items.filter(it => card(it));
+  const learning = seen.filter(it => card(it).box <= 1).length;
+  const due = seen.filter(it => card(it).due <= step && !avoid(it.id)).sort((a, b) => card(a).due - card(b).due);
+  const canNew = newThisSession < S.newMax && learning < POOL && seen.length < items.length;
+  const pickNew = () => { const fresh = items.filter(it => !card(it)); return fresh[Math.floor(Math.random() * fresh.length)]; };
+  // Jedes dritte Wort ein neues, solange der Pool Platz hat (sorgt für Abwechslung)
+  if (canNew && (due.length === 0 || store.step % 3 === 0)) return pickNew();
+  if (due.length) return due[Math.floor(Math.random() * Math.min(3, due.length))];
+  if (canNew) return pickNew();
+  const rest = seen.filter(it => !avoid(it.id)).sort((a, b) => card(a).due - card(b).due);
+  return rest[Math.floor(Math.random() * Math.min(3, rest.length))] || items[0];
 }
-function grade(it, result) { // result: 'fast' | 'slow' | 'wrong'
+function grade(it, result) { // result: 'fast' | 'slow' | 'partial' | 'wrong'
   let c = card(it);
   if (!c) { c = store.cards[it.id] = { box: 0, due: 0, ok: 0, bad: 0 }; newThisSession++; }
   if (result === 'fast') { c.box = Math.min(c.box + 1, INTERVALS.length - 1); c.ok++; }
   else if (result === 'slow') { c.box = Math.max(c.box, 1); c.ok++; }
+  else if (result === 'partial') { c.check = (c.check || 0) + 1; } // nur halb verstanden: Stufe bleibt
   else { c.box = 0; c.bad++; }
-  c.due = store.step + INTERVALS[c.box] + (result === 'wrong' ? 0 : Math.floor(Math.random() * 3));
+  c.due = store.step + (result === 'wrong' ? 4 + Math.floor(Math.random() * 3) : INTERVALS[c.box] + Math.floor(Math.random() * 4));
+  recent.push(it.id); if (recent.length > 3) recent.shift();
   store.step++; store.today++;
   save(); renderStats();
 }
@@ -216,6 +232,20 @@ function matches(heard, it) {
     if (t.length >= 6) { const pt = phon(t), ph = phon(h); if (pt.length >= 3 && ph === pt) return true; }
     const hw = h.split(' '), tw = t.split(' ');
     if (hw.length > tw.length && lev(hw.slice(-tw.length).join(' '), t) <= tol) return true;
+    return false;
+  });
+}
+// Fast richtig: Anfang verschluckt (z. B. "baby" statt "maybe", "way" statt "anyway")
+function partialMatch(heard, it) {
+  const h = core(norm(heard)); if (h.length < 2) return false;
+  return it.answers.some(a => {
+    const t = core(norm(a)); if (t.length < 3) return false;
+    for (let i = 1; i <= 3 && t.length - i >= 2; i++) {
+      const tail = t.slice(i);
+      if (h === tail || (tail.length >= 4 && lev(h, tail) <= 1)) return true;
+    }
+    if (h.length >= 3) { const ph = phon(h), pt = phon(t); if (pt.length >= 2 && ph.length === pt.length && ph.slice(1) === pt.slice(1)) return true; }
+    if (h.length >= 4 && lev(h.slice(1), t.slice(1)) <= 1) return true;
     return false;
   });
 }
@@ -267,11 +297,11 @@ function speak(text, lang, onEndSync) {
 // Im Whisper-Modus läuft ohnehin ein AudioContext fürs Mikrofon: dort kurze Töne, sonst gesprochen.
 function beep(ok) {
   const ctx = S.engine === 'local' && mic?.ctx?.state === 'running' ? mic.ctx : null;
-  if (!ctx) return speak(ok ? 'Richtig' : 'Nein', 'de');
+  if (!ctx) return speak(ok === 'part' ? 'Fast' : ok ? 'Richtig' : 'Nein', 'de');
   try {
     const o = ctx.createOscillator(), g = ctx.createGain(), t0 = ctx.currentTime;
-    o.type = 'sine'; o.frequency.value = ok ? 1175 : 330;
-    const dur = ok ? 0.09 : 0.18;
+    o.type = 'sine'; o.frequency.value = ok === 'part' ? 660 : ok ? 1175 : 330;
+    const dur = ok === 'part' ? 0.14 : ok ? 0.09 : 0.18;
     g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.4, t0 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
     o.connect(g); g.connect(ctx.destination); o.start(t0); o.stop(t0 + dur + 0.02);
     return wait(ok ? 60 : 200);
@@ -436,6 +466,8 @@ function listenLocal(it, ms) {
     if (mic) {
       const tr = mic.stream.getAudioTracks()[0];
       if (mic.ctx.state !== 'running') { try { await Promise.race([mic.ctx.resume(), wait(600)]); } catch (e) {} }
+      // Kurz warten, ob wieder Daten kommen, bevor neu verbunden wird (jedes Neu-Verbinden schaltet Bluetooth um)
+      for (let i = 0; i < 8 && performance.now() - mic.lastFrame > 400; i++) await wait(50);
       const stale = performance.now() - mic.lastFrame > 400;
       if (!tr || tr.readyState !== 'live' || tr.muted || stale || mic.ctx.state !== 'running') {
         $('mic').textContent = 'Mikrofon wird neu verbunden …'; reconnected = true;
@@ -465,7 +497,7 @@ function listenLocal(it, ms) {
       if (/[a-z]/i.test(text)) {
         if (matches(text, it)) return done({ type: 'answer', text, ok: true, t });
         const c = command(text, it); if (c) return done({ type: 'cmd', cmd: c, text, t });
-        return done({ type: 'answer', text, ok: false, t });
+        return done({ type: 'answer', text, ok: false, partial: partialMatch(text, it), t });
       }
       // Nur Geräusch: weiter zuhören, falls noch Zeit ist
       const left = ms - (performance.now() - t0);
@@ -495,6 +527,12 @@ function listenLocal(it, ms) {
 let running = false, current = null, forceKnown = false, forceSkip = false, wakeLock = null;
 // Großflächiges Signal fürs Augenwinkel: ganzer Bildschirm gelb, solange die App zuhört
 function listening(on) { document.body.classList.toggle('listen', !!on); }
+// Ergebnis kurz als ganzer Bildschirm: grün richtig, orange halb verstanden, rot falsch
+let flashT;
+function flash(kind) {
+  const b = document.body; b.classList.remove('f-ok', 'f-part', 'f-bad'); b.classList.add('f-' + kind);
+  clearTimeout(flashT); flashT = setTimeout(() => b.classList.remove('f-' + kind), kind === 'ok' ? 450 : 900);
+}
 function setStage(cls) { $('stage').className = 'stage' + (cls ? ' ' + cls : ''); }
 function show(it) { $('de').textContent = it.de; $('en').textContent = ''; $('heard').textContent = ''; setStage(''); }
 async function loop() {
@@ -519,11 +557,16 @@ async function loop() {
     await settle(2500);
     if (r.type === 'answer' && r.ok) {
       const fast = r.t <= S.fast;
-      setStage('ok'); $('status').textContent = fast ? 'Richtig, sitzt!' : 'Richtig';
+      setStage('ok'); flash('ok'); $('status').textContent = fast ? 'Richtig, sitzt!' : 'Richtig';
       await beep(true); // richtig: nur kurzer Piep, sofort weiter
       grade(it, fast ? 'fast' : 'slow');
+    } else if (r.partial) {
+      // Wahrscheinlich richtig, nur der Anfang wurde nicht erkannt: nicht als falsch werten, zum Nachschauen markieren
+      setStage('part'); flash('part'); $('status').textContent = 'Fast: Anfang nicht erkannt';
+      await beep('part');
+      grade(it, 'partial');
     } else {
-      setStage('bad');
+      setStage('bad'); flash('bad');
       $('status').textContent = r.type === 'cmd' ? 'Übersprungen' : (r.text ? 'Leider nicht' : 'Zeit abgelaufen');
       if (canListen() && r.type !== 'cmd') await beep(false);
       await speak(it.answers[0], 'en');
@@ -660,8 +703,9 @@ $('resetBtn').onclick = () => {
 $('listBtn').onclick = () => {
   if (running) stop();
   const esc = s => s.replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
-  const lbl = c => !c ? 'neu' : c.box >= 3 ? 'sitzt' : 'Stufe ' + c.box;
-  const sorted = [...items].sort((a, b) => (card(b)?.bad || 0) - (card(a)?.bad || 0) || a.i - b.i);
+  const lbl = c => (!c ? 'neu' : c.box >= 3 ? 'sitzt' : 'Stufe ' + c.box) + (c?.check ? ' · prüfen' : '');
+  const score = c => c ? (c.check || 0) * 2 + c.bad : 0;
+  const sorted = [...items].sort((a, b) => score(card(b)) - score(card(a)) || a.i - b.i);
   $('list').innerHTML = sorted.map(it => `<li><span>${esc(it.de)} → <b>${esc(it.answers[0])}</b></span><span>${lbl(card(it))}</span></li>`).join('');
   $('listDlg').showModal();
 };
