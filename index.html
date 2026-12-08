@@ -281,7 +281,7 @@ function speak(text, lang, onEndSync) {
   return new Promise(res => {
     if (!('speechSynthesis' in window)) { onEndSync?.(); return res(); }
     if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel(); // cancel() direkt vor speak() verschluckt auf iOS den Anfang
-    const u = new SpeechSynthesisUtterance(lang === 'de' ? ', ' + text : text); // kurzer Vorlauf, damit der erste Laut nicht abgehackt wird
+    const u = new SpeechSynthesisUtterance(text);
     u.lang = lang === 'de' ? 'de-DE' : 'en-US';
     const v = voiceFor(lang === 'de' ? 'de' : 'en-US', lang === 'de' ? S.vDe : S.vEn); if (v) u.voice = v;
     u.rate = S.rate;
@@ -466,8 +466,6 @@ function listenLocal(it, ms) {
     if (mic) {
       const tr = mic.stream.getAudioTracks()[0];
       if (mic.ctx.state !== 'running') { try { await Promise.race([mic.ctx.resume(), wait(600)]); } catch (e) {} }
-      // Kurz warten, ob wieder Daten kommen, bevor neu verbunden wird (jedes Neu-Verbinden schaltet Bluetooth um)
-      for (let i = 0; i < 8 && performance.now() - mic.lastFrame > 400; i++) await wait(50);
       const stale = performance.now() - mic.lastFrame > 400;
       if (!tr || tr.readyState !== 'live' || tr.muted || stale || mic.ctx.state !== 'running') {
         $('mic').textContent = 'Mikrofon wird neu verbunden …'; reconnected = true;
@@ -483,7 +481,7 @@ function listenLocal(it, ms) {
     listening(true);
     const timer = setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, ms);
     let raf; const tick = () => { $('bar').style.width = Math.min(100, (performance.now() - t0) / ms * 100) + '%'; raf = requestAnimationFrame(tick); }; tick();
-    $('mic').textContent = 'Mikrofon an · ' + Math.round(t0 - (window.__ttsEnd || t0)) + ' ms' + (reconnected ? ' (neu verbunden)' : '');
+    $('mic').textContent = 'Mikrofon an';
     const finish = async () => {
       m.onFrame = null; $('mic').textContent = 'erkenne …'; listening(false);
       const audio = to16k(chunks, m.rate);
