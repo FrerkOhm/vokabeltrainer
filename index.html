@@ -442,22 +442,7 @@ function loadASR() {
     const model = S.model;
     const progress_callback = d => { if (d.file && d.total) { files[d.file] = d; show(); } };
     let pipe = null;
-    // Der aufwendige Teil (Encoder) läuft, wenn möglich, auf der Grafikeinheit; der Decoder bleibt auf der CPU
-    if (navigator.gpu) {
-      try {
-        const ad = await navigator.gpu.requestAdapter();
-        const f16 = !!ad?.features?.has('shader-f16');
-        if (ad) {
-          pipe = await T.pipeline('automatic-speech-recognition', model, {
-            device: { encoder_model: 'webgpu', decoder_model_merged: 'wasm' },
-            dtype: { encoder_model: f16 ? 'fp16' : 'fp32', decoder_model_merged: 'q8' },
-            progress_callback
-          });
-          await pipe(new Float32Array(16000));
-          asrDevice = 'GPU' + (f16 ? ' fp16' : ' fp32');
-        }
-      } catch (e) { dlog('WebGPU nicht nutzbar: ' + (e.message || e)); pipe = null; }
-    }
+    // Hinweis: WebGPU-Versuch entfernt, er hat Safari auf dem iPhone abstürzen lassen (zu viel Speicher)
     if (!pipe) {
       pipe = await T.pipeline('automatic-speech-recognition', model, { dtype: 'q8', device: 'wasm', progress_callback });
       await pipe(new Float32Array(16000)); // Aufwärmen
