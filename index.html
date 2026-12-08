@@ -117,6 +117,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
   <div class="btns">
     <button id="testBtn">Stimmen testen</button>
     <button id="micTestBtn">Mikrofon-Test</button>
+    <button id="logBtn">Protokoll</button>
     <button class="danger" id="resetBtn">Fortschritt löschen</button>
     <button id="closeSet">Fertig</button>
   </div>
@@ -127,6 +128,13 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
   <p style="font-size:15px;color:var(--mute);margin:0 0 8px">Zähle laut, bis „Fertig.“ erscheint (ca. 20 Sekunden, mit einer kurzen Ansage dazwischen). Danach bitte einen Screenshot schicken.</p>
   <pre id="diag" style="white-space:pre-wrap;font-size:13px;background:#0f1720;padding:10px;border-radius:10px;min-height:200px;user-select:text;-webkit-user-select:text"></pre>
   <div class="btns"><button id="closeDiag">Schließen</button></div>
+</dialog>
+
+<dialog id="logDlg">
+  <h2>Protokoll</h2>
+  <p style="font-size:15px;color:var(--mute);margin:0 0 8px">Die letzten Ereignisse. „Kopieren“ tippen und den Text an Claude schicken.</p>
+  <pre id="logTxt" style="white-space:pre-wrap;font-size:12px;background:#0f1720;padding:10px;border-radius:10px;max-height:55vh;overflow:auto;user-select:text;-webkit-user-select:text"></pre>
+  <div class="btns"><button id="copyLog">Kopieren</button><button id="closeLog">Schließen</button></div>
 </dialog>
 
 <dialog id="listDlg">
@@ -277,49 +285,49 @@ function voiceFor(lang, name) {
   return vs.find(v => v.name === name) || vs.find(v => /premium|enhanced|erweitert/i.test(v.name)) || vs.find(v => v.localService) || vs[0];
 }
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
-// Robuste Sprachausgabe für iOS:
+// ---------- Protokoll (zur Fehlersuche) ----------
+const LOG = [], T0 = performance.now();
+function dlog(t) { LOG.push(((performance.now() - T0) / 1000).toFixed(2) + '  ' + t); if (LOG.length > 400) LOG.shift(); }
+
+// Sprachausgabe für iOS:
 // - Die Äußerung wird global festgehalten, sonst räumt Safari sie weg und "onend" kommt nie (App hängt).
-// - Startet die Ausgabe nicht innerhalb von 1,5 s, wird sie abgebrochen und einmal neu versucht.
-// - Das Sicherheits-Timeout läuft erst ab dem tatsächlichen Start, damit nie zugehört wird, während noch vorgelesen wird.
+// - Kein Abbrechen und Neu-Versuchen mehr: iOS bricht nicht zuverlässig ab, sonst laufen zwei Ansagen übereinander.
+// - Es wird gewartet, bis die Ausgabe wirklich zu Ende ist; Notfall-Zeitgrenzen nur, falls iOS gar nichts meldet.
 let ttsToken = 0;
 function speak(text, lang, onEndSync) {
   return new Promise(res => {
     if (!('speechSynthesis' in window)) { onEndSync?.(); return res(); }
-    let done = false, endTimer, startTimer;
-    const fin = () => {
+    const token = ++ttsToken;
+    let done = false, started = false, endTimer, startTimer;
+    const fin = why => {
       if (done) return; done = true; clearTimeout(endTimer); clearTimeout(startTimer);
+      dlog('TTS ende (' + why + '): ' + text);
       window.__ttsEnd = performance.now();
       try { onEndSync?.(); } catch (e) {} res();
     };
-    const attempt = n => {
-      const token = ++ttsToken;
-      if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
-      try { speechSynthesis.resume(); } catch (e) {}
-      const u = new SpeechSynthesisUtterance(text);
-      window.__utt = u; // gegen Garbage Collection
-      u.lang = lang === 'de' ? 'de-DE' : 'en-US';
-      const v = voiceFor(lang === 'de' ? 'de' : 'en-US', lang === 'de' ? S.vDe : S.vEn); if (v) u.voice = v;
-      u.rate = S.rate;
-      let started = false;
-      u.onstart = () => {
-        if (token !== ttsToken) return;
-        started = true; clearTimeout(startTimer);
-        endTimer = setTimeout(fin, 2000 + text.length * 140 / S.rate);
-      };
-      u.onend = () => { if (token === ttsToken) setTimeout(fin, 60); };
-      u.onerror = e => {
-        if (token !== ttsToken) return;
-        if (!started && n < 2 && e.error !== 'interrupted' && e.error !== 'canceled') { clearTimeout(startTimer); setTimeout(() => attempt(n + 1), 150); }
-        else fin();
-      };
-      startTimer = setTimeout(() => {
-        if (token !== ttsToken || started || done) return;
-        try { speechSynthesis.cancel(); } catch (e) {}
-        if (n < 2) setTimeout(() => attempt(n + 1), 150); else fin();
-      }, 1500);
-      speechSynthesis.speak(u);
+    if (speechSynthesis.speaking || speechSynthesis.pending) { dlog('TTS abbrechen (lief noch)'); speechSynthesis.cancel(); }
+    try { speechSynthesis.resume(); } catch (e) {}
+    const u = new SpeechSynthesisUtterance(text);
+    window.__utt = u; // gegen Garbage Collection
+    u.lang = lang === 'de' ? 'de-DE' : 'en-US';
+    const v = voiceFor(lang === 'de' ? 'de' : 'en-US', lang === 'de' ? S.vDe : S.vEn); if (v) u.voice = v;
+    u.rate = S.rate;
+    const est = 1500 + text.length * 150 / S.rate;
+    u.onstart = () => {
+      if (done || token !== ttsToken) return;
+      started = true; clearTimeout(startTimer); dlog('TTS start: ' + text);
+      endTimer = setTimeout(() => { if (!speechSynthesis.speaking) fin('Zeitgrenze'); else endTimer = setTimeout(() => fin('Zeitgrenze 2'), 4000); }, est);
     };
-    attempt(0);
+    u.onend = () => { if (token === ttsToken) setTimeout(() => fin('onend'), 60); };
+    u.onerror = e => { if (token === ttsToken) fin('Fehler ' + e.error); };
+    // Meldet iOS gar keinen Start: nach einer Weile weitermachen, aber nur, wenn wirklich nichts spricht
+    startTimer = setTimeout(function chk() {
+      if (done || started) return;
+      if (speechSynthesis.speaking) { dlog('TTS spricht ohne Start-Meldung'); started = true; endTimer = setTimeout(function w() { if (!speechSynthesis.speaking) fin('ohne onend'); else endTimer = setTimeout(w, 200); }, 300); return; }
+      fin('kein Start');
+    }, 3000 + est);
+    dlog('TTS ' + lang + ': ' + text);
+    speechSynthesis.speak(u);
   });
 }
 
@@ -508,6 +516,7 @@ function listenLocal(it, ms) {
     if (m.ctx.state !== 'running') { try { await Promise.race([m.ctx.resume(), wait(800)]); } catch (e) {} }
     if (m.ctx.state !== 'running') $('heard').textContent = 'Audio-Status: ' + m.ctx.state;
     const t0 = performance.now(), frameMs = 2048 / m.rate * 1000;
+    dlog('Zuhören start' + (reconnected ? ' (Mikro neu verbunden)' : ''));
     let pre = m.ring.slice(-6), chunks = [], speaking = false, onset = 0, loud = 0, quiet = 0, deadline = ms;
     listening(true);
     const timer = setTimeout(() => { if (!speaking) done({ type: 'timeout', text: '' }); }, ms);
@@ -521,7 +530,7 @@ function listenLocal(it, ms) {
       catch (e) { showWarn('Fehler bei der Erkennung: ' + (e.message || e)); }
       if (finished) return;
       $('heard').textContent = text ? '„' + text + '“' : '';
-      $('mic').textContent = '';
+      $('mic').textContent = ''; dlog('Whisper: "' + text + '"');
       const t = onset / 1000;
       if (/[a-z]/i.test(text)) {
         if (matches(text, it)) return done({ type: 'answer', text, ok: true, t });
@@ -539,7 +548,7 @@ function listenLocal(it, ms) {
       const on = Math.max(noiseFloor * 3, 0.012), off = Math.max(noiseFloor * 2, 0.008);
       if (!speaking) {
         pre.push(d); if (pre.length > 8) pre.shift();
-        if (rms > on) { speaking = true; onset = Math.max(0, now - frameMs); chunks = pre.slice(); $('mic').textContent = 'höre Sprache …'; }
+        if (rms > on) { dlog('Sprache erkannt'); speaking = true; onset = Math.max(0, now - frameMs); chunks = pre.slice(); $('mic').textContent = 'höre Sprache …'; }
         else { loud = 0; noiseFloor = noiseFloor * 0.95 + rms * 0.05; }
       } else {
         chunks.push(d);
@@ -567,6 +576,7 @@ function show(it) { $('de').textContent = it.de; $('en').textContent = ''; $('he
 async function loop() {
   while (running) {
     const it = current || pickNext(); current = it; lastId = it.id;
+    dlog('--- Wort: ' + it.de + ' → ' + it.answers[0]);
     show(it);
     $('status').textContent = 'Frage';
     await settle(6000);
@@ -579,6 +589,7 @@ async function loop() {
     if (!running) break;
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
     if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
+    dlog('Ergebnis: ' + r.type + (r.cmd ? ' ' + r.cmd : '') + (r.ok ? ' richtig' : r.partial ? ' halb' : '') + ' t=' + (r.t ?? '-'));
     if (r.type === 'blocked') { stop(); break; }
     if (r.type === 'cmd' && r.cmd === 'stop') { stop(); await speak('Beendet', 'de'); break; }
     if (r.type === 'cmd' && r.cmd === 'repeat') { continue; }
@@ -699,6 +710,19 @@ $('micTestBtn').onclick = () => {
   }).catch(e => log('getUserMedia Fehler: ' + e.name + ' ' + e.message));
 };
 $('closeDiag').onclick = () => $('diagDlg').close();
+$('logBtn').onclick = () => {
+  if (running) stop();
+  $('setDlg').close();
+  const head = 'iOS: ' + (navigator.userAgent.match(/OS [\d_]+/) || [''])[0] + ' | Modell: ' + S.model + ' | Antwortzeit: ' + S.wait + ' s | Tempo: ' + S.rate;
+  $('logTxt').textContent = head + '\n' + (LOG.slice(-150).join('\n') || '(noch leer, erst eine Runde üben)');
+  $('logDlg').showModal();
+};
+$('copyLog').onclick = async () => {
+  try { await navigator.clipboard.writeText($('logTxt').textContent); $('copyLog').textContent = 'Kopiert ✓'; }
+  catch (e) { $('copyLog').textContent = 'Bitte Text markieren'; }
+  setTimeout(() => $('copyLog').textContent = 'Kopieren', 2500);
+};
+$('closeLog').onclick = () => $('logDlg').close();
 
 // ---------- Anzeige ----------
 function renderStats() {
