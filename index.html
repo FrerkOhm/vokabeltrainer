@@ -277,18 +277,49 @@ function voiceFor(lang, name) {
   return vs.find(v => v.name === name) || vs.find(v => /premium|enhanced|erweitert/i.test(v.name)) || vs.find(v => v.localService) || vs[0];
 }
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+// Robuste Sprachausgabe für iOS:
+// - Die Äußerung wird global festgehalten, sonst räumt Safari sie weg und "onend" kommt nie (App hängt).
+// - Startet die Ausgabe nicht innerhalb von 1,5 s, wird sie abgebrochen und einmal neu versucht.
+// - Das Sicherheits-Timeout läuft erst ab dem tatsächlichen Start, damit nie zugehört wird, während noch vorgelesen wird.
+let ttsToken = 0;
 function speak(text, lang, onEndSync) {
   return new Promise(res => {
     if (!('speechSynthesis' in window)) { onEndSync?.(); return res(); }
-    if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel(); // cancel() direkt vor speak() verschluckt auf iOS den Anfang
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = lang === 'de' ? 'de-DE' : 'en-US';
-    const v = voiceFor(lang === 'de' ? 'de' : 'en-US', lang === 'de' ? S.vDe : S.vEn); if (v) u.voice = v;
-    u.rate = S.rate;
-    let done = false; const fin = () => { if (!done) { done = true; window.__ttsEnd = performance.now(); clearTimeout(t); try { onEndSync?.(); } catch (e) {} res(); } };
-    u.onend = fin; u.onerror = fin;
-    const t = setTimeout(fin, 2500 + text.length * 160); // Sicherheitsnetz, falls onend ausbleibt
-    speechSynthesis.speak(u);
+    let done = false, endTimer, startTimer;
+    const fin = () => {
+      if (done) return; done = true; clearTimeout(endTimer); clearTimeout(startTimer);
+      window.__ttsEnd = performance.now();
+      try { onEndSync?.(); } catch (e) {} res();
+    };
+    const attempt = n => {
+      const token = ++ttsToken;
+      if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
+      try { speechSynthesis.resume(); } catch (e) {}
+      const u = new SpeechSynthesisUtterance(text);
+      window.__utt = u; // gegen Garbage Collection
+      u.lang = lang === 'de' ? 'de-DE' : 'en-US';
+      const v = voiceFor(lang === 'de' ? 'de' : 'en-US', lang === 'de' ? S.vDe : S.vEn); if (v) u.voice = v;
+      u.rate = S.rate;
+      let started = false;
+      u.onstart = () => {
+        if (token !== ttsToken) return;
+        started = true; clearTimeout(startTimer);
+        endTimer = setTimeout(fin, 2000 + text.length * 140 / S.rate);
+      };
+      u.onend = () => { if (token === ttsToken) setTimeout(fin, 60); };
+      u.onerror = e => {
+        if (token !== ttsToken) return;
+        if (!started && n < 2 && e.error !== 'interrupted' && e.error !== 'canceled') { clearTimeout(startTimer); setTimeout(() => attempt(n + 1), 150); }
+        else fin();
+      };
+      startTimer = setTimeout(() => {
+        if (token !== ttsToken || started || done) return;
+        try { speechSynthesis.cancel(); } catch (e) {}
+        if (n < 2) setTimeout(() => attempt(n + 1), 150); else fin();
+      }, 1500);
+      speechSynthesis.speak(u);
+    };
+    attempt(0);
   });
 }
 
