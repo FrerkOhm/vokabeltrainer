@@ -40,7 +40,7 @@ body.f-ok .stage,body.f-part .stage,body.f-bad .stage{background:#0006}
 .stage.ok{box-shadow:inset 0 0 0 3px var(--ok)}.stage.bad{box-shadow:inset 0 0 0 3px var(--bad)}
 #go{border:0;border-radius:22px;font-size:28px;font-weight:800;color:#0f1720;background:var(--ok);min-height:120px;width:100%}
 #go.run{background:var(--acc)}
-.row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.row{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:10px}
 .row button{border:0;border-radius:16px;background:var(--card);color:var(--ink);font-size:17px;font-weight:600;min-height:64px}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;text-align:center}
 .stats div{background:var(--card);border-radius:14px;padding:10px 4px}
@@ -82,6 +82,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <button id="repBtn">Nochmal</button>
     <button id="knowBtn">Gewusst</button>
     <button id="skipBtn">Skip</button>
+    <button id="hideBtn">Weg damit</button>
   </div>
   <div class="stats">
     <div><b id="sNew">0</b><span>neu</span></div>
@@ -89,7 +90,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <div><b id="sGood">0</b><span>sitzt</span></div>
     <div><b id="sToday">0</b><span>heute</span></div>
   </div>
-  <p class="hint">Sprachbefehle: „skip“, „repeat“, „stop“ (oder „pause“, „end“, „quit“) zum Beenden. Beim ersten Öffnen lädt die App einmalig die Spracherkennung (am besten im WLAN).</p>
+  <p class="hint">„Weg damit“ oder „delete“ blendet das aktuelle Wort aus. In der Liste holst du es per Antippen zurück. Sprachbefehle: „skip“, „repeat“, „delete“, und „stop“ oder „pause“ zum Beenden. Beim ersten Öffnen lädt die App einmalig die Spracherkennung (am besten im WLAN).</p>
 </main>
 
 <dialog id="setDlg">
@@ -149,7 +150,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
 {
 const $ = id => document.getElementById(id);
 const KEY = 'vt-auto-v1';
-const INTERVALS = [6, 15, 40, 100, 250, 600, 1500]; // Abstand in Abfragen je Stufe
+const INTERVALS = [5, 12, 30, 80, 200, 500, 1200, 3000]; // Abstand in Abfragen je Stufe
 
 // ---------- Zustand ----------
 let store = {};
@@ -171,37 +172,46 @@ const card = it => store.cards[it.id];
 
 // ---------- Auswahl des nächsten Worts ----------
 // Verteiltes Wiederholen mit gemischter Reihenfolge:
-// - Ein aktiver Pool von bis zu POOL Wörtern im Lernen; neue Wörter kommen laufend dazu, solange der Pool nicht voll ist.
-// - Fällige Wörter kommen dran, aber nicht stur in Listen-Reihenfolge (zufällig unter den am längsten fälligen).
-// - Falsche Wörter kommen nach ein paar anderen wieder, nicht sofort.
-// - Neue Wörter werden zufällig aus allen Kategorien gezogen.
+// - Aktiver Lernpool von bis zu POOL Wörtern; neue Wörter kommen laufend dazu, quer aus allen Themen.
+// - Fällige Wörter zuerst (zufällig unter den am längsten fälligen).
+// - Ist nichts fällig, werden nur Wörter im Lernen vorgezogen, nie solche, die schon sitzen.
+// - Ausgeblendete Wörter kommen nicht mehr dran.
 const POOL = 15;
 let newThisSession = 0, lastId = null, recent = [];
 function pickNext() {
   const step = store.step;
   const avoid = id => id === lastId || recent.includes(id);
-  const seen = items.filter(it => card(it));
+  const seen = items.filter(it => card(it) && !card(it).hidden);
+  const fresh = items.filter(it => !card(it));
   const learning = seen.filter(it => card(it).box <= 1).length;
   const due = seen.filter(it => card(it).due <= step && !avoid(it.id)).sort((a, b) => card(a).due - card(b).due);
-  const canNew = newThisSession < S.newMax && learning < POOL && seen.length < items.length;
-  const pickNew = () => { const fresh = items.filter(it => !card(it)); return fresh[Math.floor(Math.random() * fresh.length)]; };
-  // Jedes dritte Wort ein neues, solange der Pool Platz hat (sorgt für Abwechslung)
+  const canNew = fresh.length && newThisSession < S.newMax && learning < POOL;
+  const pickNew = () => fresh[Math.floor(Math.random() * fresh.length)];
   if (canNew && (due.length === 0 || store.step % 3 === 0)) return pickNew();
   if (due.length) return due[Math.floor(Math.random() * Math.min(3, due.length))];
   if (canNew) return pickNew();
+  // Nichts fällig: Wörter im Lernen vorziehen; sitzende Wörter bleiben hinten
+  const pull = seen.filter(it => card(it).box <= 2 && !avoid(it.id)).sort((a, b) => card(a).due - card(b).due);
+  if (pull.length) return pull[Math.floor(Math.random() * Math.min(3, pull.length))];
+  if (fresh.length) return pickNew();
   const rest = seen.filter(it => !avoid(it.id)).sort((a, b) => card(a).due - card(b).due);
-  return rest[Math.floor(Math.random() * Math.min(3, rest.length))] || items[0];
+  return rest[0] || items[0];
 }
 function grade(it, result) { // result: 'fast' | 'slow' | 'partial' | 'wrong'
-  let c = card(it);
-  if (!c) { c = store.cards[it.id] = { box: 0, due: 0, ok: 0, bad: 0 }; newThisSession++; }
-  if (result === 'fast') { c.box = Math.min(c.box + 1, INTERVALS.length - 1); c.ok++; }
-  else if (result === 'slow') { c.box = Math.max(c.box, 1); c.ok++; }
-  else if (result === 'partial') { c.check = (c.check || 0) + 1; } // nur halb verstanden: Stufe bleibt
-  else { c.box = 0; c.bad++; }
-  c.due = store.step + (result === 'wrong' ? 4 + Math.floor(Math.random() * 3) : INTERVALS[c.box] + Math.floor(Math.random() * 4));
+  let c = card(it), first = false;
+  if (!c) { c = store.cards[it.id] = { box: 0, due: 0, ok: 0, bad: 0 }; newThisSession++; first = true; }
+  if (result === 'fast') { c.box = first ? 3 : Math.min(c.box + 1, INTERVALS.length - 1); c.ok++; } // beim ersten Mal sofort gewusst: gleich weit nach hinten
+  else if (result === 'slow') { c.box = first ? 1 : Math.min(Math.max(c.box, 1), c.box + (c.box >= 2 ? 0 : 1)); c.ok++; }
+  else if (result === 'partial') { c.check = (c.check || 0) + 1; }
+  else { c.box = Math.max(0, c.box >= 4 ? 1 : 0); c.bad++; } // schon sicher gewesen: nicht ganz zurück auf null
+  c.due = store.step + (result === 'wrong' ? 4 + Math.floor(Math.random() * 3) : Math.round(INTERVALS[c.box] * (0.85 + Math.random() * 0.3)));
   recent.push(it.id); if (recent.length > 3) recent.shift();
   store.step++; store.today++;
+  save(); renderStats();
+}
+function hideWord(it, on = true) {
+  const c = store.cards[it.id] ??= { box: 0, due: 0, ok: 0, bad: 0 };
+  c.hidden = on; if (!on) c.due = store.step;
   save(); renderStats();
 }
 
@@ -261,12 +271,13 @@ function partialMatch(heard, it) {
 const CMD = {
   skip: ['skip', 'skipped', 'skip it', 'skip this', 'skip that', 'i do not know', 'i dont know', 'no idea', 'next one', 'pass it'],
   stop: ['stop', 'pause', 'paws', 'stop it', 'stop please', 'pause please', 'please stop', 'quit', 'exit'],
-  repeat: ['repeat', 'again', 'say again', 'repeat that', 'say it again', 'one more time', 'come again']
+  repeat: ['repeat', 'again', 'say again', 'repeat that', 'say it again', 'one more time', 'come again'],
+  hide: ['delete', 'delete it', 'delete this', 'delete word', 'delete the word', 'remove', 'remove it', 'remove word', 'remove this word']
 };
 function command(heard, it) {
   const h = norm(heard);
   if (it.answers.some(a => norm(a) === h)) return null;
-  for (const k of ['stop', 'skip', 'repeat']) if (CMD[k].includes(h)) return k;
+  for (const k of ['stop', 'skip', 'repeat', 'hide']) if (CMD[k].includes(h)) return k;
   return null;
 }
 
@@ -674,11 +685,13 @@ async function loop(id) {
     let r = S.engine === 'local' ? (await listenLocal(it, S.wait * 1000)) : await listen(it, S.wait * 1000);
     if (!alive()) break;
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
-    if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
+    if (forceSkip) r = { type: 'cmd', cmd: window.__hideNow ? 'hide' : 'skip' };
+    window.__hideNow = false;
     dlog('Ergebnis: ' + r.type + (r.cmd ? ' ' + r.cmd : '') + (r.ok ? ' richtig' : r.partial ? ' halb' : '') + ' t=' + (r.t ?? '-'));
     if (r.type === 'blocked') { stop(); break; }
     if (r.type === 'cmd' && r.cmd === 'stop') { stop(); await speak('Beendet', 'de'); break; }
     if (r.type === 'cmd' && r.cmd === 'repeat') { continue; }
+    if (r.type === 'cmd' && r.cmd === 'hide') { hideWord(it); $('status').textContent = 'Ausgeblendet'; await beep('part'); current = null; continue; }
     $('en').textContent = it.answers[0];
     await settle(2500);
     if (r.type === 'answer' && r.ok) {
@@ -737,6 +750,11 @@ function stop() {
   try { wakeLock?.release(); } catch (e) {} wakeLock = null;
 }
 $('go').onclick = () => running ? stop() : start();
+$('hideBtn').onclick = () => {
+  const it = current; if (!it) return;
+  hideWord(it); $('status').textContent = 'Ausgeblendet: ' + it.de;
+  if (running) { forceSkip = true; window.__hideNow = true; window.__abortListen?.(); }
+};
 $('skipBtn').onclick = () => { if (running) { forceSkip = true; window.__abortListen?.(); } else if (current) { $('en').textContent = current.answers[0]; speak(current.answers[0], 'en'); } };
 $('knowBtn').onclick = () => { if (running) { forceKnown = true; window.__abortListen?.(); } };
 $('repBtn').onclick = () => { const it = current; if (it && !running) speak(it.de, 'de'); };
@@ -820,7 +838,7 @@ $('closeLog').onclick = () => $('logDlg').close();
 // ---------- Anzeige ----------
 function renderStats() {
   let neu = 0, learn = 0, good = 0;
-  for (const it of items) { const c = card(it); if (!c) neu++; else if (c.box >= 3) good++; else learn++; }
+  for (const it of items) { const c = card(it); if (c?.hidden) continue; if (!c || (!c.ok && !c.bad)) neu++; else if (c.box >= 3) good++; else learn++; }
   $('sNew').textContent = neu; $('sLearn').textContent = learn; $('sGood').textContent = good; $('sToday').textContent = store.today;
 }
 function showWarn(t) { $('warn').textContent = t; $('warn').style.display = 'block'; }
@@ -852,13 +870,20 @@ $('resetBtn').onclick = () => {
 $('listBtn').onclick = () => {
   if (running) stop();
   const esc = s => s.replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
-  const lbl = c => (!c ? 'neu' : c.box >= 3 ? 'sitzt' : 'Stufe ' + c.box) + (c?.check ? ' · prüfen' : '');
+  const lbl = c => c?.hidden ? 'ausgeblendet' : (!c || (!c.ok && !c.bad) ? 'neu' : c.box >= 3 ? 'sitzt' : 'Stufe ' + c.box) + (c?.check ? ' · prüfen' : '');
   const score = c => c ? (c.check || 0) * 2 + c.bad : 0;
   const sorted = [...items].sort((a, b) => score(card(b)) - score(card(a)) || a.i - b.i);
-  $('list').innerHTML = sorted.map(it => `<li><span>${esc(it.de)} → <b>${esc(it.answers[0])}</b></span><span>${lbl(card(it))}</span></li>`).join('');
+  $('list').innerHTML = sorted.map(it => `<li data-i="${it.i}" style="${card(it)?.hidden ? 'opacity:.45' : ''}"><span>${esc(it.de)} → <b>${esc(it.answers[0])}</b></span><span>${lbl(card(it))}</span></li>`).join('');
   $('listDlg').showModal();
 };
 $('closeList').onclick = () => $('listDlg').close();
+// Antippen eines Worts in der Liste: ausblenden bzw. zurückholen
+$('list').onclick = e => {
+  const li = e.target.closest('li'); if (!li) return;
+  const it = items[+li.dataset.i]; const on = !card(it)?.hidden;
+  hideWord(it, on);
+  li.style.opacity = on ? '.45' : ''; li.lastElementChild.textContent = on ? 'ausgeblendet' : 'zurückgeholt';
+};
 renderStats();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
