@@ -282,7 +282,9 @@ function fillVoices(sel, lang, cur) {
 }
 function voiceFor(lang, name) {
   const vs = voices.filter(v => v.lang.replace('_', '-').startsWith(lang));
-  return vs.find(v => v.name === name) || vs.find(v => /premium|enhanced|erweitert/i.test(v.name)) || vs.find(v => v.localService) || vs[0];
+  // Standardstimmen bevorzugen: Premium-/Erweitert-Stimmen starten auf dem iPhone teils sekundenlang verzögert
+  const std = v => !/premium|enhanced|erweitert|siri/i.test(v.name + ' ' + v.voiceURI);
+  return vs.find(v => v.name === name) || vs.find(v => std(v) && v.localService && v.default) || vs.find(v => std(v) && v.localService) || vs.find(std) || vs[0];
 }
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 // ---------- Protokoll (zur Fehlersuche) ----------
@@ -333,7 +335,7 @@ function speak(text, lang, onEndSync) {
     u.onend = () => { if (token === ttsToken) fin('onend'); };
     u.onerror = e => { if (token === ttsToken) fin('Fehler ' + e.error); };
     endTimer = setTimeout(poll, 120);
-    dlog('TTS ' + lang + ': ' + text);
+    dlog('TTS ' + lang + ' [' + (u.voice ? u.voice.name : 'Systemstimme') + ']: ' + text);
     speechSynthesis.speak(u);
   });
 }
@@ -487,7 +489,6 @@ async function openMic() {
 // Vor dem Vorlesen: Mikrofon zu und Audio-Verarbeitung anhalten, damit iOS die Ansage nicht zurückhält
 async function ttsMode() {
   closeMic();
-  if (actx && actx.state === 'running') { try { await Promise.race([actx.suspend(), wait(300)]); } catch (e) {} }
 }
 function closeMic() {
   if (!mic) return;
