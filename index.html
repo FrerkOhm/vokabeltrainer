@@ -259,7 +259,7 @@ function partialMatch(heard, it) {
 }
 const CMD = {
   skip: ['skip', 'skipped', 'skip it', 'skip this', 'skip that', 'i do not know', 'i dont know', 'no idea', 'next one', 'pass it'],
-  stop: ['stop', 'pause', 'paws', 'pose', 'stop it', 'halt', 'stop please', 'pause please', 'end', 'the end', 'quit', 'exit', 'finish', 'finished', 'done', 'im done', 'i am done', 'thats it for today', 'goodbye', 'bye'],
+  stop: ['stop', 'pause', 'paws', 'stop it', 'stop please', 'pause please', 'please stop', 'quit', 'exit'],
   repeat: ['repeat', 'again', 'say again', 'repeat that', 'say it again', 'one more time', 'come again']
 };
 function command(heard, it) {
@@ -297,11 +297,11 @@ let ttsToken = 0;
 function speak(text, lang, onEndSync) {
   return new Promise(res => {
     if (!('speechSynthesis' in window)) { onEndSync?.(); return res(); }
-    const token = ++ttsToken;
+    const token = ++ttsToken, tStart = performance.now();
     let done = false, started = false, endTimer, startTimer;
     const fin = why => {
       if (done) return; done = true; clearTimeout(endTimer); clearTimeout(startTimer);
-      dlog('TTS ende (' + why + '): ' + text);
+      dlog('TTS ende (' + why + ', ' + ((performance.now() - tStart) / 1000).toFixed(1) + ' s): ' + text);
       window.__ttsEnd = performance.now();
       try { onEndSync?.(); } catch (e) {} res();
     };
@@ -484,6 +484,11 @@ async function openMic() {
   src.connect(node); node.connect(ctx.destination);
   mic = m; return m;
 }
+// Vor dem Vorlesen: Mikrofon zu und Audio-Verarbeitung anhalten, damit iOS die Ansage nicht zurückhält
+async function ttsMode() {
+  closeMic();
+  if (actx && actx.state === 'running') { try { await Promise.race([actx.suspend(), wait(300)]); } catch (e) {} }
+}
 function closeMic() {
   if (!mic) return;
   try { mic.node.onaudioprocess = null; mic.src.disconnect(); mic.node.disconnect(); mic.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
@@ -526,12 +531,15 @@ function listenLocal(it, ms) {
       const audio = to16k(chunks, m.rate);
       let text = '';
       const td = performance.now();
-      try { const out = await (await loadASR())(audio, { max_new_tokens: 16 }); text = (out.text || '').trim(); }
+      try { const out = await (await loadASR())(audio, { max_new_tokens: 12 }); text = (out.text || '').trim(); }
       catch (e) { showWarn('Fehler bei der Erkennung: ' + (e.message || e)); }
       if (finished) return;
       $('heard').textContent = text ? '„' + text + '“' : '';
       $('mic').textContent = ''; dlog('Whisper (' + Math.round(performance.now() - td) + ' ms, ' + asrDevice + '): "' + text + '"');
       const t = onset / 1000;
+      // Typische Whisper-Halluzinationen bei Geräusch/Stille wie Geräusch behandeln
+      const HALLU = ['thank you', 'thanks', 'thank you very much', 'thanks for watching', 'thank you for watching', 'you', 'bye', 'bye bye', 'goodbye', 'okay', 'oh', 'hmm', 'mm', 'uh', 'um', 'wow'];
+      if (HALLU.includes(norm(text)) && !matches(text, it)) { dlog('als Geräusch gewertet: "' + text + '"'); text = ''; }
       if (/[a-z]/i.test(text)) {
         if (matches(text, it)) return done({ type: 'answer', text, ok: true, t });
         const c = command(text, it); if (c) return done({ type: 'cmd', cmd: c, text, t });
@@ -554,7 +562,7 @@ function listenLocal(it, ms) {
         chunks.push(d);
         quiet = rms < off ? quiet + frameMs : 0;
         const len = now - onset;
-        if ((quiet > 550 && len > 300) || len > 5000) finish();
+        if ((quiet > 450 && len > 250) || len > 5000) finish();
       }
     };
     m.onFrame = onFrame;
@@ -581,7 +589,7 @@ async function loop() {
     $('status').textContent = 'Frage';
     await settle(6000);
     if (!running) break;
-    if (S.engine === 'local') closeMic(); // Mikrofon vor dem Vorlesen freigeben: sonst hält iOS die Ansage teils sekundenlang fest
+    if (S.engine === 'local') await ttsMode(); // Mikrofon vor dem Vorlesen freigeben: sonst hält iOS die Ansage teils sekundenlang fest
     await speak(it.de, 'de', () => { if (running && S.engine === 'apple') startRecognizer(); });
     if (!running) break;
     $('status').textContent = canListen() ? 'Ich höre zu …' : 'Denk nach …';
@@ -610,7 +618,7 @@ async function loop() {
       setStage('bad'); flash('bad');
       $('status').textContent = r.type === 'cmd' ? 'Übersprungen' : (r.text ? 'Leider nicht' : 'Zeit abgelaufen');
       if (canListen() && r.type !== 'cmd') await beep(false);
-      if (S.engine === 'local') closeMic();
+      if (S.engine === 'local') await ttsMode();
       await speak(it.answers[0], 'en');
       grade(it, canListen() ? 'wrong' : 'slow');
     }

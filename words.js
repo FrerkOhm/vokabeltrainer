@@ -334,7 +334,7 @@ const WORDS = [
 ["wachsen", "grow", "Verben"],
 ["sich verletzen", "get hurt|hurt myself|hurt yourself", "Verben"],
 ["wehtun", "hurt", "Verben"],
-["erkältet sein", "have a cold|have got a cold", "Verben"],
+["erkältet sein", "have a cold|have got a cold|got a cold|i have a cold|ive got a cold|i got a cold", "Verben"],
 
 // Adjektive und Beschreibungen
 ["beschäftigt", "busy", "Adjektive"],
