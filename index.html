@@ -110,6 +110,7 @@ ul.list li span:last-child{color:var(--mute);text-align:right}
     <option value="Xenova/whisper-base.en">Genau (ca. 80 MB, empfohlen)</option>
     <option value="Xenova/whisper-tiny.en">Klein und schnell, ungenauer (ca. 40 MB)</option>
   </select>
+  <label><input type="checkbox" id="kaIn" style="width:22px;height:22px;vertical-align:middle;margin-right:8px">Bluetooth wach halten (unhörbares Rauschen während der Übung)</label>
   <label>Deutsche Stimme</label><select id="vDe"></select>
   <label>Englische Stimme (US)</label><select id="vEn"></select>
   <label>Neue Wörter pro Sitzung höchstens</label>
@@ -328,6 +329,18 @@ async function playClip(lang, text) {
     setTimeout(fin, buf.duration * 1000 + 800); // Sicherheitsnetz
     src.start();
   });
+}
+// Bluetooth wach halten: sehr leises Rauschen in Endlosschleife, nur während der Übung
+let kaSrc = null;
+function keepAlive(on) {
+  if (!on || !S.keepAlive || !actx) { try { kaSrc?.stop(); } catch (e) {} kaSrc = null; return; }
+  if (kaSrc) return;
+  const len = actx.sampleRate * 2, buf = actx.createBuffer(1, len, actx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1);
+  const src = actx.createBufferSource(), g = actx.createGain();
+  src.buffer = buf; src.loop = true; g.gain.value = 0.0008; // etwa -60 dB: praktisch unhörbar
+  src.connect(g); g.connect(actx.destination); src.start(); kaSrc = src;
+  dlog('Bluetooth-wach-halten an');
 }
 function stopClip() { try { clipSrc?.stop(); } catch (e) {} clipSrc = null; }
 // Vorlesen: zuerst die fertige Datei, sonst die iOS-Sprachausgabe (dann Mikrofon vorher freigeben)
@@ -709,6 +722,7 @@ async function start() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {}
   if (!running || id !== sessionId) return;
   dlog('=== Übung gestartet (#' + id + ')');
+  keepAlive(true);
   loop(id);
 }
 function stop() {
@@ -717,7 +731,7 @@ function stop() {
   try { rec?.abort(); } catch (e) {} rec = null; $('mic').textContent = ''; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
   $('status').textContent = 'Pausiert'; $('bar').style.width = '0';
   window.__abortListen?.();
-  stopClip();
+  stopClip(); keepAlive(false);
   closeMic();
   try { speechSynthesis.cancel(); } catch (e) {}
   try { wakeLock?.release(); } catch (e) {} wakeLock = null;
@@ -817,6 +831,8 @@ function bindRange(id, valId, key, fmt = v => v) {
   el.oninput = () => { S[key] = +el.value; $(valId).textContent = fmt(S[key]); save(); };
 }
 bindRange('tIn', 'tVal', 'wait'); bindRange('fIn', 'fVal', 'fast'); bindRange('rIn', 'rVal', 'rate', v => Math.round(v * 100) + ' %'); bindRange('nIn', 'nVal', 'newMax', v => ' ' + v);
+$('kaIn').checked = !!S.keepAlive;
+$('kaIn').onchange = e => { S.keepAlive = e.target.checked; save(); };
 $('engIn').value = S.engine; $('modIn').value = S.model;
 $('engIn').onchange = e => { S.engine = e.target.value; save(); if (S.engine === 'local') loadASR().catch(() => {}); };
 $('modIn').onchange = e => { S.model = e.target.value; save(); if (S.engine === 'local') loadASR().catch(() => {}); };
