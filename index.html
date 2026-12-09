@@ -644,21 +644,22 @@ function flash(kind) {
 }
 function setStage(cls) { $('stage').className = 'stage' + (cls ? ' ' + cls : ''); }
 function show(it) { $('de').textContent = it.de; $('en').textContent = ''; $('heard').textContent = ''; setStage(''); }
-async function loop() {
-  while (running) {
+async function loop(id) {
+  const alive = () => running && id === sessionId; // nur die zuletzt gestartete Übung darf weiterlaufen
+  while (alive()) {
     const it = current || pickNext(); current = it; lastId = it.id;
     dlog('--- Wort: ' + it.de + ' → ' + it.answers[0]);
     show(it);
     $('status').textContent = 'Frage';
     await settle(6000);
-    if (!running) break;
+    if (!alive()) break;
     prefetchClips(it);
-    await speak(it.de, 'de', () => { if (running && S.engine === 'apple') startRecognizer(); });
-    if (!running) break;
+    await speak(it.de, 'de', () => { if (alive() && S.engine === 'apple') startRecognizer(); });
+    if (!alive()) break;
     $('status').textContent = canListen() ? 'Ich höre zu …' : 'Denk nach …';
     forceKnown = forceSkip = false;
     let r = S.engine === 'local' ? (await listenLocal(it, S.wait * 1000)) : await listen(it, S.wait * 1000);
-    if (!running) break;
+    if (!alive()) break;
     if (forceKnown) r = { type: 'answer', ok: true, t: 0 };
     if (forceSkip) r = { type: 'cmd', cmd: 'skip' };
     dlog('Ergebnis: ' + r.type + (r.cmd ? ' ' + r.cmd : '') + (r.ok ? ' richtig' : r.partial ? ' halb' : '') + ' t=' + (r.t ?? '-'));
@@ -689,7 +690,10 @@ async function loop() {
   }
 }
 function canListen() { return S.engine === 'local' ? !!navigator.mediaDevices?.getUserMedia : !!SR; }
+let sessionId = 0;
 async function start() {
+  if (running) return;
+  const id = ++sessionId;
   $('warn').style.display = canListen() ? 'none' : 'block';
   running = true; blocked = false;
   // Sprachausgabe in der Tipp-Geste freischalten (iOS)
@@ -700,13 +704,15 @@ async function start() {
     try { await openMic(); } catch (e) { showWarn('Kein Zugriff aufs Mikrofon (' + (e.name || e) + '). In Safari über „aA“ > Website-Einstellungen > Mikrofon „Erlauben“ wählen.'); stop(); return; }
     $('status').textContent = 'Lade Spracherkennung …';
     try { await loadASR(); } catch (e) { stop(); return; }
-    if (!running) return;
+    if (!running || id !== sessionId) return;
   }
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) {}
-  loop();
+  if (!running || id !== sessionId) return;
+  dlog('=== Übung gestartet (#' + id + ')');
+  loop(id);
 }
 function stop() {
-  running = false; listening(false);
+  running = false; sessionId++; // laufende Übung beendet sich beim nächsten Schritt listening(false);
   // Beim Beenden das Mikrofon sofort abschalten (Neustart kommt ohnehin erst per Tipp)
   try { rec?.abort(); } catch (e) {} rec = null; $('mic').textContent = ''; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
   $('status').textContent = 'Pausiert'; $('bar').style.width = '0';
