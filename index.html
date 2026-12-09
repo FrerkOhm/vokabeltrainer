@@ -287,6 +287,68 @@ function voiceFor(lang, name) {
   return vs.find(v => v.name === name) || vs.find(v => std(v) && v.localService && v.default) || vs.find(v => std(v) && v.localService) || vs.find(std) || vs[0];
 }
 if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+// ---------- Fertige Ansagen (Audiodateien) ----------
+// Alle Wörter liegen als MP3 im Ordner audio/ (Name = Kurz-Hash aus Sprache und Text).
+// Abgespielt wird über denselben AudioContext wie das Mikrofon: kein Umschalten der iOS-Audio-Sitzung,
+// keine Verzögerung der iOS-Sprachausgabe. Fehlt eine Datei, springt die iOS-Sprachausgabe ein.
+const clipBuf = new Map();
+async function clipKey(lang, text) {
+  const d = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(lang + '|' + text));
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 12);
+}
+function getClip(lang, text) {
+  const k = lang + '|' + text;
+  if (clipBuf.has(k)) return clipBuf.get(k);
+  const p = (async () => {
+    if (!actx || !window.crypto?.subtle) return null;
+    const r = await fetch('audio/' + await clipKey(lang, text) + '.mp3');
+    if (!r.ok) return null;
+    const ab = await r.arrayBuffer();
+    return await new Promise((ok, bad) => actx.decodeAudioData(ab, ok, bad));
+  })().catch(() => null);
+  p.then(b => { if (!b) clipBuf.delete(k); });
+  clipBuf.set(k, p);
+  if (clipBuf.size > 80) clipBuf.delete(clipBuf.keys().next().value);
+  return p;
+}
+function prefetchClips(it) { if (it) { getClip('de', it.de); getClip('en', it.answers[0]); } }
+let clipSrc = null;
+async function playClip(lang, text) {
+  if (S.clips === false || !actx) return false;
+  const buf = await getClip(lang, text);
+  if (!buf) return false;
+  if (actx.state !== 'running') { try { await Promise.race([actx.resume(), wait(500)]); } catch (e) {} }
+  if (actx.state !== 'running') return false;
+  dlog('Clip ' + lang + ': ' + text);
+  return new Promise(res => {
+    const src = actx.createBufferSource();
+    src.buffer = buf; src.connect(actx.destination);
+    let done = false; const fin = () => { if (done) return; done = true; clipSrc = null; dlog('Clip ende: ' + text); res(true); };
+    src.onended = fin; clipSrc = src;
+    setTimeout(fin, buf.duration * 1000 + 800); // Sicherheitsnetz
+    src.start();
+  });
+}
+function stopClip() { try { clipSrc?.stop(); } catch (e) {} clipSrc = null; }
+// Vorlesen: zuerst die fertige Datei, sonst die iOS-Sprachausgabe (dann Mikrofon vorher freigeben)
+async function speak(text, lang, onEndSync) {
+  if (await playClip(lang, text)) { window.__ttsEnd = performance.now(); try { onEndSync?.(); } catch (e) {} return; }
+  if (S.engine === 'local') closeMic();
+  return speakTTS(text, lang, onEndSync);
+}
+// Alle Ansagen im Hintergrund einmal laden, damit sie auch ohne Netz da sind
+const CLIP_VERSION = 1;
+async function precacheClips() {
+  if (!window.crypto?.subtle || store.clipsCached === CLIP_VERSION) return;
+  const list = []; for (const it of items) list.push(['de', it.de], ['en', it.answers[0]]);
+  let n = 0;
+  for (const [l, t] of list) {
+    try { const r = await fetch('audio/' + await clipKey(l, t) + '.mp3'); if (r.ok) { await r.arrayBuffer(); n++; } } catch (e) {}
+  }
+  if (n > list.length * 0.95) { store.clipsCached = CLIP_VERSION; save(); }
+  dlog('Ansagen offline geladen: ' + n + '/' + list.length);
+}
+
 // ---------- Protokoll (zur Fehlersuche) ----------
 const LOG = [], T0 = performance.now();
 function dlog(t) { LOG.push(((performance.now() - T0) / 1000).toFixed(2) + '  ' + t); if (LOG.length > 400) LOG.shift(); }
@@ -296,7 +358,7 @@ function dlog(t) { LOG.push(((performance.now() - T0) / 1000).toFixed(2) + '  ' 
 // - Kein Abbrechen und Neu-Versuchen mehr: iOS bricht nicht zuverlässig ab, sonst laufen zwei Ansagen übereinander.
 // - Es wird gewartet, bis die Ausgabe wirklich zu Ende ist; Notfall-Zeitgrenzen nur, falls iOS gar nichts meldet.
 let ttsToken = 0;
-function speak(text, lang, onEndSync) {
+function speakTTS(text, lang, onEndSync) {
   return new Promise(res => {
     if (!('speechSynthesis' in window)) { onEndSync?.(); return res(); }
     const token = ++ttsToken, tStart = performance.now();
@@ -590,7 +652,7 @@ async function loop() {
     $('status').textContent = 'Frage';
     await settle(6000);
     if (!running) break;
-    if (S.engine === 'local') await ttsMode(); // Mikrofon vor dem Vorlesen freigeben: sonst hält iOS die Ansage teils sekundenlang fest
+    prefetchClips(it);
     await speak(it.de, 'de', () => { if (running && S.engine === 'apple') startRecognizer(); });
     if (!running) break;
     $('status').textContent = canListen() ? 'Ich höre zu …' : 'Denk nach …';
@@ -619,7 +681,6 @@ async function loop() {
       setStage('bad'); flash('bad');
       $('status').textContent = r.type === 'cmd' ? 'Übersprungen' : (r.text ? 'Leider nicht' : 'Zeit abgelaufen');
       if (canListen() && r.type !== 'cmd') await beep(false);
-      if (S.engine === 'local') await ttsMode();
       await speak(it.answers[0], 'en');
       grade(it, canListen() ? 'wrong' : 'slow');
     }
@@ -633,7 +694,7 @@ async function start() {
   running = true; blocked = false;
   // Sprachausgabe in der Tipp-Geste freischalten (iOS)
   if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); }
-  if (S.engine === 'local') unlockAudio();
+  unlockAudio(); // für Ansagen und Mikrofon
   $('go').textContent = 'Pause'; $('go').classList.add('run');
   if (S.engine === 'local') {
     try { await openMic(); } catch (e) { showWarn('Kein Zugriff aufs Mikrofon (' + (e.name || e) + '). In Safari über „aA“ > Website-Einstellungen > Mikrofon „Erlauben“ wählen.'); stop(); return; }
@@ -650,6 +711,7 @@ function stop() {
   try { rec?.abort(); } catch (e) {} rec = null; $('mic').textContent = ''; $('go').textContent = 'Weiter'; $('go').classList.remove('run');
   $('status').textContent = 'Pausiert'; $('bar').style.width = '0';
   window.__abortListen?.();
+  stopClip();
   closeMic();
   try { speechSynthesis.cancel(); } catch (e) {}
   try { wakeLock?.release(); } catch (e) {} wakeLock = null;
@@ -754,6 +816,7 @@ $('engIn').onchange = e => { S.engine = e.target.value; save(); if (S.engine ===
 $('modIn').onchange = e => { S.model = e.target.value; save(); if (S.engine === 'local') loadASR().catch(() => {}); };
 // Modell schon beim Öffnen laden (am besten im WLAN), danach liegt es im Speicher von Safari
 if (S.engine === 'local') loadASR().catch(() => {});
+setTimeout(() => precacheClips(), 4000);
 $('vDe').onchange = e => { S.vDe = e.target.value; save(); };
 $('vEn').onchange = e => { S.vEn = e.target.value; save(); };
 $('setBtn').onclick = () => { if (running) stop(); loadVoices(); $('setDlg').showModal(); };
